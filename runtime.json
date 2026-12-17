@@ -1,0 +1,78 @@
+{
+    "models": {
+        "release": "models-1",
+        "files": {
+            "colorize.onnx": {
+                "size": 135444403,
+                "sha256": "147549f5a011299ee41cf96c7f80f1b534077cf74958e23e1ee9167bc0c06b24"
+            },
+            "cutout-fast.onnx": {
+                "size": 114538221,
+                "sha256": "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402"
+            },
+            "cutout-precise.onnx": {
+                "size": 489666272,
+                "sha256": "3654c741eb80bd926ada8fed1713b506ccf8d30eb1f6487e87eb9f234f33df09"
+            },
+            "denoise.onnx": {
+                "size": 39639627,
+                "sha256": "cdc3dc8a29e9eb6a21ce02881fd52a1ec2836bd6b338c4bb1cce2f68011688ba"
+            },
+            "inpaint.onnx": {
+                "size": 208044816,
+                "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+            },
+            "matting.onnx": {
+                "size": 52552879,
+                "sha256": "9bdc40b56cd9305ccd8e18168c1c0e3cadf390a5315539e36ca92227aaaf73ab"
+            },
+            "object-point.onnx": {
+                "size": 10678872,
+                "sha256": "61a92c068352e739c252acc268e64887ca7d6685cf17068249f6775f779c013f"
+            },
+            "object-see.onnx": {
+                "size": 81596539,
+                "sha256": "3609044469d71210402e3dd5846574e3ade8262dd5aa28a6d56f324e2ca1f123"
+            },
+            "upscale-anime.onnx": {
+                "size": 9026886,
+                "sha256": "765f9e076964e10c54e48d18ba36735c23111349fe1a02209db3652ec4353ac3"
+            },
+            "upscale-x2plus.onnx": {
+                "size": 33748946,
+                "sha256": "adacdbd7d5f501af81061db4d3f8b80875bb37846f30f93e15d858bc6db4efa4"
+            },
+            "upscale-x4plus.onnx": {
+                "size": 33737869,
+                "sha256": "6b4a210643c71f688e67c523142469db096bd44c163ffe60f1a49933ab8427cb"
+            }
+        }
+    },
+    "native": {
+        "release": "native-1",
+        "systems": {
+            "macos-arm64": {
+                "name": "native-macos-arm64.tar.gz",
+                "size": 3832649,
+                "sha256": "547b8de9b2aec3990dcae7b6f4c616be242332dc6d317bbc0107ec4836788b41"
+            },
+            "windows-x64": {
+                "name": "native-windows-x64.tar.gz",
+                "size": 5150993,
+                "sha256": "bbc7296ab3bf8a10ceab286ee75cbf3267fee1f181be10ff783263e6a0d97832"
+            }
+        }
+    },
+    "onnxruntime": {
+        "macos-arm64": {
+            "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz",
+            "sha256": "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043",
+            "library": "lib/libonnxruntime.1.32.0.dylib"
+        },
+        "windows-x64": {
+            "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip",
+            "sha256": "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127",
+            "library": "lib/onnxruntime.dll"
+        }
+    }
+}

@@ -1,0 +1,146 @@
+[package]
+name = "pixelforge"
+version = "1.0.0"
+edition = "2024"
+description = "An image viewer with a built-in editor for Windows and macOS."
+authors = ["burakov"]
+homepage = "https://burakov.net/projects/pixelforge/"
+repository = "https://github.com/Nickbur/pixelforge"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["image", "viewer", "editor", "photo", "paint"]
+categories = ["gui", "multimedia::images"]
+
+# Installers, via `cargo packager` (BUILD.md, "Packages and releases"): a
+# per-user NSIS setup on Windows, Pixelforge.app and a .dmg on macOS.
+# `node scripts/stage.mjs` fills in what ships beside the binary and writes a
+# configuration for each package: the whole one, and the update without models.
+[package.metadata.packager]
+product-name = "Pixelforge"
+identifier = "net.burakov.Pixelforge"
+publisher = "burakov"
+copyright = "Copyright (c) 2026 Mykola Burakov"
+category = "Photography"
+out-dir = "target/packages"
+icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]
+binaries = [{ path = "pixelforge", main = true }]
+resources = ["THIRD-PARTY-NOTICES", "NATIVE-NOTICES"]
+# The document types of the macOS app: the formats Pixelforge opens, the list of
+# src/picture/decode.rs (a test keeps them equal). The Windows installer doesn't
+# use them: Pixelforge registers its types itself (src/associations.rs).
+file-associations = [
+    { name = "Picture", role = "editor", extensions = [
+        "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "tif", "tiff",
+        "tga", "qoi", "ico", "cur", "pbm", "pgm", "ppm", "pnm", "pam", "exr", "hdr", "ff", "icb",
+        "vda", "vst", "farbfeld", "heic", "heif", "hif", "avif", "jxl", "svg", "svgz", "psd", "psb",
+        "pcx", "xbm", "xpm", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "rw2", "raw",
+        "rwl", "raf", "orf", "pef", "srw", "dng", "3fr",
+    ] },
+]
+
+# Installs into %LOCALAPPDATA%\Programs\Pixelforge without administrator
+# rights. The template is cargo-packager's with Pixelforge's changes.
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "packaging/windows/installer.nsi"
+installer-icon = "assets/icon.ico"
+sidebar-image = "assets/installer-sidebar.bmp"
+appdata-paths = ["$APPDATA/burakov/Pixelforge"]
+
+# Signed with the Developer ID certificate the release workflow imports, then
+# notarized and stapled: without that most people can't open the app.
+[package.metadata.packager.macos]
+signing-identity = "Developer ID Application"
+minimum-system-version = "14.0"
+entitlements = "packaging/macos/entitlements.plist"
+
+# An exception to a lint states why, like `eslint-disable -- <reason>` in JavaScript:
+# write `#[expect(lint, reason = "...")]`.
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+# Debug builds optimize too: unoptimized, opening a 24 megapixel JPEG and
+# scaling it for the screen takes seconds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Speed over size: decoding, scaling and editing run over every pixel.
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0.104"
+# Asks GitHub for a newer version and checks the download's signature.
+cargo-packager-updater = "0.2.3"
+directories = "6.0.0"
+env_logger = "0.11.11"
+gpui-kit = "=0.13.0"
+# AVIF is written with rav1e, whose assembly needs nasm on x86 (BUILD.md).
+image = { version = "0.25.10", default-features = false, features = ["avif", "bmp", "exr", "ff", "gif", "hdr", "ico", "jpeg", "nasm", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
+# The metadata blocks inside JPEG, PNG and WebP files (spec MD-05).
+img-parts = "0.4.2"
+# JPEG XL files; writing them goes through libjxl (NATIVE-NOTICES).
+jxl-oxide = { version = "0.12.6", features = ["rayon"] }
+# The EXIF fields of the Info panel (spec MD-01).
+kamadak-exif = "0.6.2"
+# Opens libheif, LibRaw and libjxl when a file needs them (spec PF11).
+libloading = "0.9.0"
+log = "0.4.34"
+# Colour profiles (spec VW-10).
+moxcms = "0.8.2"
+# The packed layers of Photoshop files with 16 bits a channel (spec LY-07).
+miniz_oxide = "0.9.1"
+# Runs the AI models (spec 7) through ONNX Runtime, a library of its own next to
+# the binary; nothing is downloaded at build time or later.
+# unslop-allow: the name of the crate's feature
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-24", "coreml", "directml", "load-dynamic", "std"] }
+# Scaling a picture for the screen on every core.
+rayon = "1.11.0"
+# SVG files, and the shapes and text drawn on a picture. GPUI brings it too.
+resvg = "0.49.0"
+rfd = "0.17.2"
+# XMP packets.
+roxmltree = "0.21.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+single-instance = "0.3.3"
+# The colour names of SVG, which XPM files use too.
+svgtypes = "0.16.2"
+# The pages of a TIFF (spec VW-07); `image` reads its first one only.
+tiff = "0.11.3"
+# JPEG with every option, and turning one without a loss (spec GE-10).
+turbojpeg = { version = "1.6.0", default-features = false, features = ["cmake"] }
+webp = { version = "0.3.1", default-features = false }
+
+[dev-dependencies]
+# GPUI's test platform: the window tests open the real window off screen,
+# press its keys and buttons and read what it shows.
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+
+# macOS-only: the text system of the tests that draw the window off screen,
+# at the version gpui-kit brings.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = "=0.3.16"
+
+# macOS-only: pen pressure, tilt and the eraser end, which GPUI doesn't pass on,
+# and what a double click in Finder opens.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSGeometry", "NSString"] }
+
+# Windows-only: the icon and the version details of the .exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Windows-only: pens, media keys, the colour of a place on the screen, and the
+# registry for the file types and the installed copy.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

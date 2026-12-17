@@ -1,0 +1,329 @@
+# A tag `vX.Y.Z` builds the release: a Windows installer and a portable ZIP, a
+# signed and notarized macOS disk image for Apple Silicon, the updates without
+# the AI models and their signatures, latest.json for the in-app updater and
+# SHA256SUMS.txt. Everything lands in a draft GitHub release; publishing the
+# draft is the owner's click, and it starts `packages.yml`.
+#
+# The models and the native libraries come from the releases runtime.json names
+# (scripts/get-runtime.mjs), and scripts/stage.mjs puts a package together
+# (BUILD.md, "Packages and releases").
+#
+# Secrets live in the `release` environment, so workflows from forks never see
+# them.
+name: Release
+
+on:
+    push:
+        tags: ['v*.*.*']
+
+permissions:
+    contents: read
+
+env:
+    CARGO_PACKAGER_VERSION: 0.11.8
+
+jobs:
+    windows:
+        name: Windows installer
+        runs-on: windows-latest
+        environment: release
+        permissions:
+            contents: read
+            actions: read
+        outputs:
+            signed: ${{ steps.signing.outputs.signed }}
+        env:
+            SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: The tag matches Cargo.toml
+              run: |
+                  version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+                  if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+                      echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $version"
+                      exit 1
+                  fi
+
+            # The assembly of the JPEG and AVIF encoders.
+            - name: NASM
+              run: |
+                  choco install nasm -y --no-progress
+                  echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - id: runtime
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      models
+                      native
+                  key: runtime-${{ runner.os }}-${{ hashFiles('runtime.json') }}
+
+            - name: Models and native libraries
+              if: steps.runtime.outputs.cache-hit != 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: node scripts/get-runtime.mjs
+
+            - name: Rust
+              run: rustup update stable && rustup default stable
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: cargo-packager
+              run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+
+            - name: Build
+              run: cargo build --release
+
+            # Windows signing goes through SignPath (free for open source).
+            # Without its token the release ships unsigned.
+            - name: Signing
+              id: signing
+              run: echo "signed=${{ env.SIGNPATH_API_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+
+            - name: Upload the executable for signing
+              if: env.SIGNPATH_API_TOKEN != ''
+              id: unsigned-exe
+              uses: actions/upload-artifact@v7
+              with:
+                  name: unsigned-exe
+                  path: target/release/pixelforge.exe
+                  if-no-files-found: error
+
+            - name: Sign the executable
+              if: env.SIGNPATH_API_TOKEN != ''
+              uses: signpath/github-action-submit-signing-request@v3
+              with:
+                  api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+                  organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+                  project-slug: pixelforge
+                  signing-policy-slug: release-signing
+                  artifact-configuration-slug: executable
+                  github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+                  wait-for-completion: true
+                  wait-for-completion-timeout-in-seconds: 3600
+                  output-artifact-directory: target/release
+
+            # The DLLs, Microsoft's C++ runtime, the models, and a configuration
+            # for each of the two installers.
+            - name: Stage
+              run: node scripts/stage.mjs
+
+            # The binary is already built (and signed), so packaging only wraps it.
+            - name: Package the installers
+              run: |
+                  mkdir -p dist
+                  cargo packager --config target/package/packager-update.json --release --formats nsis
+                  mv target/packages/*-setup.exe dist/Pixelforge-win-x64-update.exe
+                  cargo packager --config target/package/packager.json --release --formats nsis
+                  mv target/packages/*-setup.exe dist/Pixelforge-win-x64.exe
+
+            - name: Upload the installers for signing
+              if: env.SIGNPATH_API_TOKEN != ''
+              id: unsigned-setup
+              uses: actions/upload-artifact@v7
+              with:
+                  name: unsigned-setup
+                  path: dist/*.exe
+                  if-no-files-found: error
+
+            - name: Sign the installers
+              if: env.SIGNPATH_API_TOKEN != ''
+              uses: signpath/github-action-submit-signing-request@v3
+              with:
+                  api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+                  organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+                  project-slug: pixelforge
+                  signing-policy-slug: release-signing
+                  artifact-configuration-slug: installer
+                  github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+                  wait-for-completion: true
+                  wait-for-completion-timeout-in-seconds: 3600
+                  output-artifact-directory: dist
+
+            # The same files as the installer, in one folder.
+            - name: Portable ZIP
+              run: |
+                  folder=target/package/portable
+                  mkdir -p "$folder/models"
+                  cp target/release/pixelforge.exe target/package/windows/* "$folder/"
+                  cp native/onnxruntime/ThirdPartyNotices.txt NATIVE-NOTICES THIRD-PARTY-NOTICES LICENSE-* "$folder/"
+                  cp models/*.onnx "$folder/models/"
+                  (cd "$folder" && /c/Windows/System32/tar.exe -a -cf ../portable.zip *)
+                  mv target/package/portable.zip dist/Pixelforge-win-x64-portable.zip
+
+            # The in-app updater only installs a download whose signature
+            # matches the key built into Pixelforge (src/update.rs).
+            - name: Sign for the updater
+              env:
+                  CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+                  CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+              run: |
+                  cargo packager signer sign dist/Pixelforge-win-x64.exe
+                  cargo packager signer sign dist/Pixelforge-win-x64-update.exe
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: windows
+                  path: dist/
+                  compression-level: 0
+                  if-no-files-found: error
+
+    macos:
+        name: macOS disk image
+        runs-on: macos-latest
+        environment: release
+        env:
+            APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+            APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+            APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+            APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: The tag matches Cargo.toml
+              run: |
+                  version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+                  if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+                      echo "FAIL: tag $GITHUB_REF_NAME, Cargo.toml $version"
+                      exit 1
+                  fi
+
+            # Without the Developer ID certificate and notarization the app
+            # can't be opened on a current Mac, so there is no unsigned build.
+            - name: Signing secrets are set
+              run: |
+                  for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_ISSUER; do
+                      if [ -z "${!name}" ]; then
+                          echo "FAIL: the release environment has no $name"
+                          exit 1
+                      fi
+                  done
+
+            - name: Notarization key file
+              env:
+                  APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+              run: |
+                  key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+                  printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key"
+                  echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - id: runtime
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      models
+                      native
+                  key: runtime-${{ runner.os }}-${{ hashFiles('runtime.json') }}
+
+            - name: Models and native libraries
+              if: steps.runtime.outputs.cache-hit != 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: node scripts/get-runtime.mjs
+
+            - name: Rust
+              run: rustup update stable && rustup default stable
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: cargo-packager
+              run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+
+            - name: Build
+              run: cargo build --release
+
+            - name: Stage
+              run: node scripts/stage.mjs
+
+            # Signs the libraries, signs and notarizes Pixelforge.app, makes the
+            # .dmg.
+            - name: Package, sign and notarize
+              run: |
+                  cargo packager --config target/package/packager.json --release --formats app,dmg
+                  mkdir -p dist
+                  mv target/packages/*.dmg dist/Pixelforge-mac-arm64.dmg
+
+            # cargo-packager notarizes the app but only signs the disk image,
+            # and Gatekeeper rejects a signed disk image that isn't notarized.
+            # Stapling fails unless Apple accepted the submission.
+            - name: Notarize the disk image
+              run: |
+                  dmg=dist/Pixelforge-mac-arm64.dmg
+                  xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+                  xcrun stapler staple "$dmg"
+                  spctl -a -vv -t open --context context:primary-signature "$dmg"
+
+            # The finished app without its models: the updater puts those of the
+            # installed copy back, and the seal is whole again (src/update.rs).
+            - name: The update
+              env:
+                  COPYFILE_DISABLE: 1
+              run: |
+                  tar -czf dist/Pixelforge-mac-arm64-update.app.tar.gz -C target/packages \
+                      --exclude Pixelforge.app/Contents/Resources/models Pixelforge.app
+
+            - name: Sign for the updater
+              env:
+                  CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+                  CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+              run: |
+                  cargo packager signer sign dist/Pixelforge-mac-arm64.dmg
+                  cargo packager signer sign dist/Pixelforge-mac-arm64-update.app.tar.gz
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: macos
+                  path: dist/
+                  compression-level: 0
+                  if-no-files-found: error
+
+    draft:
+        name: Draft release
+        needs: [windows, macos]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - uses: actions/download-artifact@v8
+              with:
+                  path: dist
+                  pattern: '{windows,macos}'
+                  merge-multiple: true
+
+            - name: latest.json and checksums
+              run: node scripts/release.mjs dist "${GITHUB_REF_NAME#v}"
+
+            # SignPath Foundation asks every release it signed to say so.
+            - name: Draft the GitHub release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SIGNED: ${{ needs.windows.outputs.signed }}
+              run: |
+                  rm dist/*.sig
+                  notes="Check a download against SHA256SUMS.txt. The files with \"update\" in their name are for Pixelforge's own updater."
+                  if [ "$SIGNED" = "true" ]; then
+                      notes="$notes"$'\n\n'"Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+                  fi
+                  gh release create "$GITHUB_REF_NAME" --draft \
+                      --title "Pixelforge ${GITHUB_REF_NAME#v}" \
+                      --notes "$notes" \
+                      dist/Pixelforge-* dist/latest.json dist/SHA256SUMS.txt

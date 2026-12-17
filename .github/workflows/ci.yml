@@ -1,0 +1,83 @@
+# The same gate as `npm run build`, for every push and pull request, on both
+# systems Pixelforge runs on. Pull requests from forks run here too: this workflow
+# reads no secrets and writes nothing. It waits until the repository is public:
+# only then are GitHub's machines free.
+name: CI
+
+on:
+    push:
+        branches: [main, develop]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    CARGO_DENY_VERSION: 0.20.2
+    CARGO_LLVM_COV_VERSION: 0.9.2
+
+jobs:
+    build:
+        name: Build (${{ matrix.os }})
+        if: ${{ !github.event.repository.private }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [windows-latest, macos-latest]
+        runs-on: ${{ matrix.os }}
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Rust
+              run: rustup update stable && rustup default stable
+
+            - uses: Swatinem/rust-cache@v2
+
+            # The assembly of the JPEG and AVIF encoders on x86.
+            - name: NASM
+              if: runner.os == 'Windows'
+              run: |
+                  choco install nasm -y --no-progress
+                  echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
+
+            # `npm run build` runs `cargo deny check licenses bans sources`
+            # (deny.toml); the cache above keeps the installed binary.
+            - name: cargo-deny
+              run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+
+            # The coverage gate of the Rust code (scripts/coverage-check.mjs).
+            - name: cargo-llvm-cov
+              run: |
+                  rustup component add llvm-tools-preview
+                  cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            # The tests of the native formats and the AI tools need them.
+            - id: runtime
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      models
+                      native
+                  key: runtime-${{ runner.os }}-${{ hashFiles('runtime.json') }}
+
+            - name: Models and native libraries
+              if: steps.runtime.outputs.cache-hit != 'true'
+              run: node scripts/get-runtime.mjs
+
+            # No lockfile in the repository, so `npm install`, never `npm ci`.
+            - name: Node tools
+              run: npm install
+
+            - name: Build
+              run: npm run build
