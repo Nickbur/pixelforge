@@ -187,7 +187,7 @@ The secrets live in the repository's `release` environment: the update key, the 
 there is one, the token of [SignPath](https://signpath.org), which signs the Windows files. Without it the installer is
 released unsigned.
 
-`ci.yml` runs `npm run build` on Windows and macOS for every push and pull request, once the repository is public.
+`ci.yml` runs `npm run build` on Windows and macOS for every push and pull request.
 
 ## When a library or a model changes
 
