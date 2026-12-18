@@ -39,6 +39,17 @@ describe('the list of components', () => {
         for (const model of models) expect(named).toContain(model);
     });
 
+    it('has every library runtime.json gets from Microsoft', () => {
+        const runtime = JSON.parse(readFileSync(new URL('../runtime.json', import.meta.url), 'utf8'));
+        const libraries = Object.values(runtime.onnxruntime)
+            .flatMap((archives) => archives.flatMap(({ files }) => Object.keys(files)))
+            .filter((path) => /\.(dll|dylib)$/.test(path))
+            .map((path) => path.split('/').pop());
+        const named = COMPONENTS.flatMap(({ files }) => files);
+        expect(libraries).toContain('DirectML.dll');
+        for (const library of libraries) expect(named).toContain(library);
+    });
+
     it('names only texts that have a file', () => {
         for (const { texts } of COMPONENTS) for (const name of texts) expect(TEXTS).toHaveProperty([name]);
     });

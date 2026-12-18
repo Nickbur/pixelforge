@@ -108,18 +108,34 @@ impl Model {
         RUNTIME.is_some() && self.path().is_some()
     }
 
-    /// These run many times faster on a graphics processor; the others gain
-    /// nothing there, or lose.
+    /// These run many times faster on the graphics card, measured on each
+    /// system. Core ML on macOS speeds up the upscalers only. DirectML on
+    /// Windows speeds up the rest as well, except LaMa, which it can't run, and
+    /// DDColor, which it can't load.
     fn likes_graphics(self) -> bool {
-        matches!(
-            self,
-            Model::UpscalePhoto4 | Model::UpscalePhoto2 | Model::UpscaleDrawing
-        )
+        if cfg!(windows) {
+            !matches!(self, Model::Inpaint | Model::Colorize)
+        } else {
+            matches!(
+                self,
+                Model::UpscalePhoto4 | Model::UpscalePhoto2 | Model::UpscaleDrawing
+            )
+        }
     }
 }
 
+/// DirectML, which the Windows runtime opens by its name alone the first time a
+/// model asks for the graphics card. Where the program's folder has no copy, as
+/// for the tests in target's deps folder, Windows would take the old one in
+/// System32; opened here first, the name means the copy next to the runtime.
+#[cfg(windows)]
+static DIRECTML: LazyLock<Option<libloading::Library>> =
+    LazyLock::new(|| crate::picture::native::open("onnxruntime", "DirectML"));
+
 /// ONNX Runtime, found and opened once.
 static RUNTIME: LazyLock<Option<Environment>> = LazyLock::new(|| {
+    #[cfg(windows)]
+    LazyLock::force(&DIRECTML);
     let name = if cfg!(windows) {
         "onnxruntime"
     } else {
@@ -136,18 +152,52 @@ static RUNTIME: LazyLock<Option<Environment>> = LazyLock::new(|| {
         .ok()
 });
 
-type Loaded = (Model, Arc<Mutex<Session>>);
+/// A model in memory, and whether it runs on the graphics card.
+type Loaded = (Model, bool, Arc<Mutex<Session>>);
 
 static LOADED: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 
-fn session(model: Model) -> Result<Arc<Mutex<Session>>, Trouble> {
+/// The models the graphics card failed to load or to run, out of its memory
+/// most likely. They stay on the processor until the models are let go.
+static REFUSED: Mutex<Vec<Model>> = Mutex::new(Vec::new());
+
+fn refused() -> std::sync::MutexGuard<'static, Vec<Model>> {
+    REFUSED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why a model gave nothing, before it is told: what failed on the graphics
+/// card can still be tried on the processor.
+enum Refusal {
+    Trouble(Trouble),
+    Load(ort::Error),
+    Run(ort::Error),
+}
+
+impl From<Trouble> for Refusal {
+    fn from(trouble: Trouble) -> Refusal {
+        Refusal::Trouble(trouble)
+    }
+}
+
+impl From<Cancelled> for Refusal {
+    fn from(_: Cancelled) -> Refusal {
+        Refusal::Trouble(Trouble::Cancelled)
+    }
+}
+
+fn session(model: Model, graphics: bool) -> Result<Arc<Mutex<Session>>, Refusal> {
     let mut loaded = LOADED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(at) = loaded.iter().position(|(of, _)| *of == model) {
+    if let Some(at) = loaded
+        .iter()
+        .position(|(of, on, _)| *of == model && *on == graphics)
+    {
         // The one used last goes last.
         let found = loaded.remove(at);
-        let session = found.1.clone();
+        let session = found.2.clone();
         loaded.push(found);
         return Ok(session);
     }
@@ -160,11 +210,12 @@ fn session(model: Model) -> Result<Arc<Mutex<Session>>, Trouble> {
     let Some(runtime) = RUNTIME.as_ref() else {
         return Err(Trouble::Told(
             "ONNX Runtime is missing from Pixelforge's folder: install Pixelforge again".into(),
-        ));
+        )
+        .into());
     };
     let path = model.path().ok_or_else(missing)?;
     let load = || -> ort::Result<Session> {
-        let provider = if !model.likes_graphics() {
+        let provider = if !graphics {
             CPU::default().build()
         } else if cfg!(windows) {
             DirectML::default().build()
@@ -180,29 +231,34 @@ fn session(model: Model) -> Result<Arc<Mutex<Session>>, Trouble> {
         let mut builder = Session::builder(runtime)?
             .with_auto_device(AutoDevicePolicy::PreferCPU)?
             .with_execution_providers([provider])?;
+        // ONNX Runtime 1.24, the last one with DirectML, can't load the
+        // half-precision ViTMatte once it fuses the model's layer norms; 1.32
+        // on macOS can.
+        if cfg!(windows) && model == Model::Matting {
+            builder = builder.with_disabled_optimizers("SimplifiedLayerNormFusion")?;
+        }
         builder.commit_from_file(&path)
     };
     let session = load().map_err(|e| {
         log::error!("cannot load {}: {e}", path.display());
-        Trouble::Told(format!(
-            "The file {} can't be loaded: install Pixelforge again",
-            model.file()
-        ))
+        Refusal::Load(e)
     })?;
     let session = Arc::new(Mutex::new(session));
-    loaded.push((model, session.clone()));
+    loaded.push((model, graphics, session.clone()));
     if loaded.len() > KEPT {
         loaded.remove(0);
     }
     Ok(session)
 }
 
-/// Let go of the models in memory.
+/// Let go of the models in memory. The graphics card gets another chance with
+/// those it refused.
 pub fn unload() {
     LOADED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    refused().clear();
 }
 
 /// Numbers for a model, or from one.
@@ -212,6 +268,7 @@ pub struct Tensor {
     pub data: Vec<f32>,
 }
 
+#[derive(Clone)]
 pub enum Input {
     Numbers(Tensor),
     Labels(Vec<usize>, Vec<i64>),
@@ -229,12 +286,55 @@ pub fn run(
     inputs: Vec<(&'static str, Input)>,
     job: &Job,
 ) -> Result<Vec<Tensor>, Trouble> {
+    let graphics = model.likes_graphics() && !refused().contains(&model);
+    run_on(model, graphics, inputs, job)
+}
+
+/// `run` on the graphics card or the processor. What the card fails to load or
+/// to run, the processor does over.
+fn run_on(
+    model: Model,
+    graphics: bool,
+    inputs: Vec<(&'static str, Input)>,
+    job: &Job,
+) -> Result<Vec<Tensor>, Trouble> {
+    let spare = graphics.then(|| inputs.clone());
+    let made = match (attempt(model, graphics, inputs, job), spare) {
+        (Err(Refusal::Load(e) | Refusal::Run(e)), Some(inputs)) => {
+            log::warn!("{} goes to the processor: {e}", model.file());
+            refused().push(model);
+            LOADED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(of, on, _)| !(*of == model && *on));
+            attempt(model, false, inputs, job)
+        }
+        (made, _) => made,
+    };
+    made.map_err(|refusal| match refusal {
+        Refusal::Trouble(trouble) => trouble,
+        Refusal::Load(_) => Trouble::Told(format!(
+            "The file {} can't be loaded: install Pixelforge again",
+            model.file()
+        )),
+        Refusal::Run(_) => Trouble::Told(
+            "The AI model couldn't finish: there may be too little free memory".into(),
+        ),
+    })
+}
+
+fn attempt(
+    model: Model,
+    graphics: bool,
+    inputs: Vec<(&'static str, Input)>,
+    job: &Job,
+) -> Result<Vec<Tensor>, Refusal> {
     job.check()?;
-    let session = session(model)?;
+    let session = session(model, graphics)?;
     job.check()?;
     let failed = |e: ort::Error| {
         log::error!("{} failed: {e}", model.file());
-        Trouble::Told("The AI model couldn't finish: there may be too little free memory".into())
+        Refusal::Run(e)
     };
     let mut fed = Vec::with_capacity(inputs.len());
     for (name, input) in inputs {
@@ -358,6 +458,39 @@ mod tests {
         assert!(wide[..8].is_sorted());
         assert_eq!((wide[0], wide[7]), (0., 3.));
         assert_eq!(stretched(&ramp, (2, 2), (2, 2)), ramp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_runtime_runs_on_its_own_directml() {
+        if RUNTIME.is_some() {
+            assert!(DIRECTML.is_some(), "DirectML.dll next to onnxruntime.dll");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_directml_fails_the_processor_does() {
+        let job = Job::default();
+        let grey = |planes: usize| Tensor {
+            shape: vec![1, planes, 512, 512],
+            data: vec![0.5; planes * 512 * 512],
+        };
+        if Model::Colorize.is_there() {
+            // DirectML can't load DDColor.
+            let made = run_on(Model::Colorize, true, vec![("image", grey(3).into())], &job);
+            assert_eq!(made.unwrap()[0].shape, [1, 2, 512, 512]);
+            // With four planes instead of three the processor fails as well.
+            let made = run_on(Model::Colorize, true, vec![("image", grey(4).into())], &job);
+            let told = "The AI model couldn't finish: there may be too little free memory";
+            assert_eq!(made.unwrap_err(), Trouble::Told(told.into()));
+        }
+        if Model::Inpaint.is_there() {
+            // It loads LaMa but can't run it.
+            let inputs = vec![("image", grey(3).into()), ("mask", grey(1).into())];
+            let made = run_on(Model::Inpaint, true, inputs, &job);
+            assert_eq!(made.unwrap()[0].shape, [1, 3, 512, 512]);
+        }
     }
 
     #[test]

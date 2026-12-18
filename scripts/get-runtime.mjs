@@ -1,6 +1,7 @@
 // Gets what Pixelforge needs beside its own code into models/ and native/ (BUILD.md, "Models and native libraries"):
-// the AI models, the libraries for HEIC, AVIF, raw files and JPEG XL, and ONNX Runtime from Microsoft. runtime.json
-// lists every file with its SHA-256, and a file that doesn't match it is thrown away. What is there already stays.
+// the AI models, the libraries for HEIC, AVIF, raw files and JPEG XL, and ONNX Runtime from Microsoft, with DirectML on
+// Windows. runtime.json lists every file with its SHA-256, and a file that doesn't match it is thrown away. What is
+// there already stays.
 //
 //     node scripts/get-runtime.mjs
 //
@@ -111,19 +112,43 @@ async function getLibraries({ release, systems }, name, root, folder, io, write)
     io.exec(tarProgram(io), ['-xf', to, '-C', root]);
 }
 
-async function getOnnxRuntime({ url, sha256: hash, library }, root, folder, io, write) {
-    const name = basename(library);
+async function isInPlace(target, files) {
+    for (const [name, { sha256: hash }] of files) {
+        const path = join(target, name);
+        if (!existsSync(path) || (await sha256(path)) !== hash) return false;
+    }
+    return true;
+}
+
+/**
+ * ONNX Runtime, and on Windows the DirectML it runs on the graphics card with, from Microsoft's archives: each file
+ * runtime.json names goes from its place in an archive to native/onnxruntime. The set is whole or taken anew, so a
+ * runtime of another version leaves nothing of its own behind.
+ */
+async function getOnnxRuntime(archives, root, folder, io, write) {
     const target = join(root, 'native', 'onnxruntime');
-    const place = join(target, name.endsWith('.dll') ? 'bin' : 'lib', name);
-    if (existsSync(place)) return;
-    const to = join(folder, basename(url));
-    await get({ url, hash, to }, io, write);
-    io.exec(tarProgram(io), ['-xf', to, '-C', folder]);
-    const unpacked = join(folder, basename(url).replace(/\.(tgz|zip)$/, ''));
-    mkdirSync(dirname(place), { recursive: true });
-    copyFileSync(join(unpacked, library), place);
-    copyFileSync(join(unpacked, 'LICENSE'), join(target, 'LICENSE.txt'));
-    copyFileSync(join(unpacked, 'ThirdPartyNotices.txt'), join(target, 'ThirdPartyNotices.txt'));
+    if (
+        await isInPlace(
+            target,
+            archives.flatMap(({ files }) => Object.entries(files)),
+        )
+    )
+        return;
+    rmSync(target, { recursive: true, force: true });
+    for (const [index, { url, sha256: hash, files }] of archives.entries()) {
+        const to = join(folder, basename(url));
+        await get({ url, hash, to }, io, write);
+        const unpacked = join(folder, `unpacked-${index}`);
+        mkdirSync(unpacked);
+        const wanted = Object.entries(files);
+        io.exec(tarProgram(io), ['-xf', to, '-C', unpacked, ...wanted.map(([, { from }]) => from)]);
+        for (const [name, { from, sha256: expected }] of wanted) {
+            const found = await sha256(join(unpacked, from));
+            if (found !== expected) throw new Error(`the SHA-256 of ${name} is ${found}, expected ${expected}`);
+            mkdirSync(dirname(join(target, name)), { recursive: true });
+            copyFileSync(join(unpacked, from), join(target, name));
+        }
+    }
 }
 
 /** Gets everything that is missing; returns the exit code. */

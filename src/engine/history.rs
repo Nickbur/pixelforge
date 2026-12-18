@@ -617,7 +617,6 @@ mod tests {
     use crate::engine::original::Original;
     use crate::testing::{Folder, coordinates};
     use image::Rgba;
-    use std::time::{Duration, Instant};
 
     fn frame(side: u32) -> Stack {
         Stack::of(Arc::new(coordinates(side, side)), false)
@@ -790,7 +789,6 @@ mod tests {
     #[test]
     fn steps_past_the_budget_wait_on_the_disk() {
         let folder = Folder::new("scratch");
-        let files = || std::fs::read_dir(&folder.0).unwrap().count();
         let mut picture = Picture::new(600);
         let mut history = History::new(64, Some(folder.0.clone()));
         let small = vec![frame(64)];
@@ -799,11 +797,8 @@ mod tests {
         for step in 0..5 {
             picture.paint(&mut history, step * 4, 100);
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while files() < 5 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(files(), 5, "all but the newest");
+        // All but the newest.
+        folder.wait_for(5);
         for step in (0..5).rev() {
             history.undo(picture.state()).unwrap();
             assert_eq!(picture.at(step * 4), (step * 4) as u8);
@@ -812,14 +807,7 @@ mod tests {
         assert_eq!(picture.frames[0].pixels().as_ref(), &coordinates(600, 600));
         assert!(!history.is_changed());
         // The steps now ahead wait there as well, all but the next one.
-        let until = |count: usize| {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while files() != count && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert_eq!(files(), count);
-        };
-        until(5);
+        folder.wait_for(5);
         assert!(history.take_overflow() && history.ahead().count() == 6);
         history.redo(picture.state()).unwrap();
         for step in 0..5 {
@@ -827,22 +815,14 @@ mod tests {
             assert_eq!(picture.at(step * 4), 100);
         }
         assert!(!history.take_overflow(), "going along is no news");
-        until(5);
+        folder.wait_for(5);
         drop(history);
-        until(0);
+        folder.wait_for(0);
     }
 
     #[test]
     fn an_original_comes_back_from_memory_and_from_the_disk() {
         let folder = Folder::new("scratch-original");
-        let files = |count: usize| {
-            let there = || std::fs::read_dir(&folder.0).map_or(0, Iterator::count);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while there() != count && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert_eq!(there(), count);
-        };
         let pixels = Arc::new(coordinates(50, 40));
         let placed = |scale: f64| Original {
             pixels: pixels.clone(),
@@ -874,7 +854,7 @@ mod tests {
             picture.paint(&mut history, 12, 90);
             let whole = picture.frames.clone();
             history.push("Grey", Change::Whole(whole), None);
-            files(if budget == 64 { 3 } else { 0 });
+            folder.wait_for(if budget == 64 { 3 } else { 0 });
             for _ in 0..3 {
                 history.undo(picture.state()).unwrap();
             }
@@ -890,7 +870,7 @@ mod tests {
             history.redo(picture.state()).unwrap();
             assert_eq!(picture.frames[0].layer().source, None);
             drop(history);
-            files(0);
+            folder.wait_for(0);
         }
     }
 
@@ -1006,7 +986,6 @@ mod tests {
     #[test]
     fn layers_taken_out_wait_on_the_disk_too() {
         let folder = Folder::new("scratch-layers");
-        let files = || std::fs::read_dir(&folder.0).unwrap().count();
         let mut picture = Picture::new(700);
         let mut history = History::new(64, Some(folder.0.clone()));
         picture.add(&mut history, "One");
@@ -1024,11 +1003,7 @@ mod tests {
         };
         history.push("Delete layer", back, None);
         picture.paint(&mut history, 0, 9);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while files() < 2 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(files(), 2);
+        folder.wait_for(2);
         history.undo(picture.state()).unwrap();
         history.undo(picture.state()).unwrap();
         assert!(picture.frames[0].flat() == seen);

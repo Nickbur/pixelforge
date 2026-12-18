@@ -29,10 +29,12 @@ Pixelforge runs on Windows 10 and 11 (x64) and on macOS 14 or newer with Apple S
 node scripts/get-runtime.mjs
 ```
 
-This gets 1.2 GB once: the AI models into `models/` and the native libraries into `native/`. `runtime.json` lists every
-file with its SHA-256. The models and the libraries for HEIC, AVIF, raw files and JPEG XL come from two releases of this
-repository, `models-1` and `native-1`, and ONNX Runtime from Microsoft. While the repository is private, the script needs
-GitHub's own program, signed in: `winget install GitHub.cli` or `brew install gh`, then `gh auth login`.
+This gets 1.2 GB once, 1.4 GB on Windows: the AI models into `models/` and the native libraries into `native/`.
+`runtime.json` lists every file with its SHA-256. The models and the libraries for HEIC, AVIF, raw files and JPEG XL come
+from two releases of this repository, `models-1` and `native-1`, and ONNX Runtime from Microsoft. On Windows that is its
+build with DirectML, which runs the models on the graphics card, and DirectML itself, both from NuGet. While the
+repository is private, the script needs GitHub's own program, signed in: `winget install GitHub.cli` or
+`brew install gh`, then `gh auth login`.
 
 `build.rs` places them next to the binary. Pixelforge opens each library when it needs it; without them it builds and
 runs, and says which one a file would need.
@@ -206,6 +208,12 @@ latest version of Pixelforge:
 gh release create native-2 --prerelease --title "Native libraries 2" --notes "For scripts/get-runtime.mjs" target/runtime/*.tar.gz
 ```
 
-Then change `runtime.json` and write NATIVE-NOTICES anew with `node scripts/native-notices.mjs`.
+Then change `runtime.json` and write NATIVE-NOTICES anew with `node scripts/native-notices.mjs`, on a Mac: the Windows
+archive names its licence files differently.
+
+ONNX Runtime and DirectML are Microsoft's files as released. A new version of either changes its archive in
+`runtime.json`: the address, the SHA-256, and for each file taken from it the place inside and its own SHA-256.
+`get-runtime.mjs` replaces the whole set when one file differs. Microsoft's last build of ONNX Runtime with DirectML is
+1.24.4, so Windows stays there while macOS takes newer ones; the `api-24` feature of the `ort` crate needs 1.24 or newer.
 
 libheif, libde265 and LibRaw are under the LGPL and stay files of their own, so anyone can put their own build in place.

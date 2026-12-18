@@ -102,8 +102,10 @@ Until the first release is published, build Pixelforge yourself: [BUILD.md](BUIL
 
 Windows may show "Windows protected your PC" for an installer that isn't signed: click "More info", then "Run anyway".
 
-On a Mac, enlarging a photo runs on the graphics processor. On Windows every AI tool runs on the processor, so the same
-photo takes longer there.
+Enlarging a photo runs on the graphics card. On Windows so do cutting out, selecting an object, refining its edges and
+taking noise away; filling a hole and colouring a photo stay on the processor, as every AI tool but enlarging does on a
+Mac. The graphics card on Windows needs DirectX 12, and whatever it can't do, for want of memory or otherwise, the
+processor does instead, only slower.
 
 ## Development
 
