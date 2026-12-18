@@ -64,15 +64,55 @@
         }
     },
     "onnxruntime": {
-        "macos-arm64": {
-            "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz",
-            "sha256": "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043",
-            "library": "lib/libonnxruntime.1.32.0.dylib"
-        },
-        "windows-x64": {
-            "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip",
-            "sha256": "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127",
-            "library": "lib/onnxruntime.dll"
-        }
+        "macos-arm64": [
+            {
+                "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz",
+                "sha256": "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043",
+                "files": {
+                    "lib/libonnxruntime.1.32.0.dylib": {
+                        "from": "onnxruntime-osx-arm64-1.32.0/lib/libonnxruntime.1.32.0.dylib",
+                        "sha256": "51c5a25a3dfafd74f62f403e6e0dc7881d97c0e627c703a4d9548c5677abc8fd"
+                    },
+                    "LICENSE.txt": {
+                        "from": "onnxruntime-osx-arm64-1.32.0/LICENSE",
+                        "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+                    },
+                    "ThirdPartyNotices.txt": {
+                        "from": "onnxruntime-osx-arm64-1.32.0/ThirdPartyNotices.txt",
+                        "sha256": "d8696258afcf9df7827a5e01d6b6d55ee9b461b4e82020f5f48242deb9cc2270"
+                    }
+                }
+            }
+        ],
+        "windows-x64": [
+            {
+                "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+                "sha256": "57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681",
+                "files": {
+                    "bin/onnxruntime.dll": {
+                        "from": "runtimes/win-x64/native/onnxruntime.dll",
+                        "sha256": "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40"
+                    },
+                    "LICENSE.txt": {
+                        "from": "LICENSE",
+                        "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"
+                    },
+                    "ThirdPartyNotices.txt": {
+                        "from": "ThirdPartyNotices.txt",
+                        "sha256": "fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866"
+                    }
+                }
+            },
+            {
+                "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
+                "sha256": "4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9",
+                "files": {
+                    "bin/DirectML.dll": {
+                        "from": "bin/x64-win/DirectML.dll",
+                        "sha256": "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1"
+                    }
+                }
+            }
+        ]
     }
 }

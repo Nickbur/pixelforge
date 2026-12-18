@@ -1094,6 +1094,7 @@ impl Workbench {
                 };
                 if let Some(frame) = &mut self.crop {
                     frame.drag(grip, at, held, picture, ratio);
+                    self.crop_exact = false;
                 }
             }
             Drag::Slider(id) => self.slide(id, position, window, cx),

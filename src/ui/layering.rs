@@ -5,6 +5,7 @@ use super::canvas::bgra_image;
 use super::command::{Cmd, Run};
 use super::controls::plain;
 use super::panels::PANEL_RIGHT;
+use super::queue::BUSY;
 use super::theme::{hsla, palette};
 use super::{Drag, Workbench};
 use crate::assets::icon;
@@ -132,7 +133,7 @@ impl Workbench {
     /// the way. Work going on was started for the layers as they are.
     fn may_arrange(&mut self, cmd: Cmd, cx: &mut Context<Self>) -> bool {
         if self.work.is_some() {
-            self.say("Wait for the work in the status bar first", cx);
+            self.say(BUSY, cx);
             return false;
         }
         if !self.document().is_some_and(super::Document::takes_layers) {
@@ -240,7 +241,7 @@ impl Workbench {
         };
         let other = stack.active() != active;
         if other && self.work.is_some() {
-            self.say("Wait for the work in the status bar first", cx);
+            self.say(BUSY, cx);
             return;
         }
         let id = |at: usize| stack.layers()[at].id;

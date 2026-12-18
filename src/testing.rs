@@ -2,6 +2,7 @@
 
 use image::{Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A folder of one test, deleted at the end.
 pub struct Folder(pub PathBuf);
@@ -19,6 +20,22 @@ impl Folder {
         let path = self.0.join(name);
         save(&path, &coordinates(width, height));
         path
+    }
+
+    /// Wait until the folder holds `count` files. The look that finds them
+    /// decides: files come and go on threads of their own, and a second look
+    /// could meet one that is about to be deleted.
+    #[track_caller]
+    pub fn wait_for(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let there = std::fs::read_dir(&self.0).map_or(0, Iterator::count);
+            if there == count {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{there} files, not {count}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

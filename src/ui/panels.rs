@@ -2,7 +2,7 @@
 //! sub-panel, the Info panel, the frame bar and the status bar.
 
 use super::command::{Cmd, Run, WINDOW};
-use super::controls::{Pick, PickFont, plain};
+use super::controls::{Pick, PickFont, plain, sample};
 use super::guides::Side;
 use super::palettes::Swatch;
 use super::steps::ARROW;
@@ -344,8 +344,9 @@ impl Workbench {
     }
 
     /// What is known about the picture (spec 8).
-    pub(super) fn info_panel(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn info_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let histogram = self.histogram_section(window, cx);
         let (frame, mut body) = self.sub_panel("Info", cx);
         let Some(document) = self.document() else {
             return frame.child(
@@ -443,39 +444,29 @@ impl Workbench {
                 }))
         };
         let heading = |text: &'static str| div().font_weight(FontWeight::MEDIUM).child(text);
-        body = body
-            .child(rows(facts))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(heading("Histogram"))
-                    .child(self.histogram(72., cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(heading("EXIF"))
-                    .map(|section| {
-                        if exif.is_empty() {
-                            section.child(
-                                div()
-                                    .text_color(hsla(p.muted))
-                                    .child("This file has no EXIF."),
-                            )
-                        } else {
-                            section.child(rows(exif))
-                        }
-                    })
-                    .child(div().flex().child(self.text_button(
-                        "Edit metadata...",
-                        Cmd::EditMetadata,
-                        cx,
-                    ))),
-            );
+        body = body.child(rows(facts)).child(histogram).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(heading("EXIF"))
+                .map(|section| {
+                    if exif.is_empty() {
+                        section.child(
+                            div()
+                                .text_color(hsla(p.muted))
+                                .child("This file has no EXIF."),
+                        )
+                    } else {
+                        section.child(rows(exif))
+                    }
+                })
+                .child(div().flex().child(self.text_button(
+                    "Edit metadata...",
+                    Cmd::EditMetadata,
+                    cx,
+                ))),
+        );
         if !changes.is_empty() {
             let list = changes.join(", ");
             body = body.child(
@@ -627,10 +618,14 @@ impl Workbench {
         if total > 0 && !matches!(self.shown, Shown::Nothing) {
             bar = bar.child(mono(format!("{place} / {total}")));
         }
-        // A task or a notice takes the middle; otherwise what the pointer is on.
+        // A task with what waits behind it, and a notice, take the middle;
+        // otherwise what the pointer is on.
         if let Some(task) = &self.task {
-            bar = bar.child(self.task_view(task.label.clone(), task.done, task.job.is_some(), cx));
-        } else if let Some(notice) = &self.notice {
+            bar = bar
+                .child(self.task_view(task.label.clone(), task.done, task.job.is_some(), cx))
+                .children(self.queue_view(cx));
+        }
+        if let Some(notice) = &self.notice {
             bar = bar.child(
                 div()
                     .min_w_0()
@@ -638,20 +633,15 @@ impl Workbench {
                     .text_color(hsla(p.text))
                     .child(notice.clone()),
             );
-        } else if let Some(((x, y), colour)) = self.under_pointer() {
-            let [r, g, b, _] = colour.0;
+        } else if self.task.is_none()
+            && let Some(((x, y), colour)) = self.under_pointer()
+        {
             bar = bar.child(mono(format!("{x}, {y}"))).child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .size(px(11.))
-                            .border_1()
-                            .border_color(hsla(p.input))
-                            .bg(hsla(u32::from_be_bytes([0, r, g, b]))),
-                    )
+                    .child(sample(colour, cx))
                     .child(mono(Self::colour_words(colour))),
             );
         }
@@ -697,19 +687,45 @@ impl Workbench {
             }))
             .when(cancellable, |row| {
                 row.child(
-                    div()
-                        .id("cancel-task")
-                        .debug_selector(|| "cancel-task".to_string())
-                        .px(px(6.))
-                        .text_color(hsla(p.accent))
-                        .hover(|style| style.bg(hsla(p.hover)))
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    status_link("cancel-task", "Cancel", cx).on_click(cx.listener(
+                        |this, _, window, cx| {
                             this.run(Cmd::CancelTask, window, cx);
-                        }))
-                        .child("Cancel"),
+                        },
+                    )),
                 )
             })
     }
+
+    /// What waits for the task in the status bar (spec UX-04).
+    fn queue_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let words = self.queue_words()?;
+        let clear = cx.listener(|this, _, _, cx| {
+            this.waiting.clear();
+            cx.notify();
+        });
+        Some(
+            div()
+                .debug_selector(|| "queue".to_string())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .child(words)
+                .child(status_link("clear-queue", "Clear queue", cx).on_click(clear)),
+        )
+    }
+}
+
+/// A word of the status bar that can be clicked.
+fn status_link(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div> {
+    let p = palette(cx);
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .px(px(6.))
+        .text_color(hsla(p.accent))
+        .hover(|style| style.bg(hsla(p.hover)))
+        .child(label)
 }
 
 impl Render for Workbench {

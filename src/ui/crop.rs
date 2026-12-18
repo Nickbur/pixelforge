@@ -157,6 +157,26 @@ impl CropFrame {
         (self.top, self.bottom) = place(y, self.top, self.bottom, height);
     }
 
+    /// Cut exactly `by` pixels off a side, an edge or a corner named as in
+    /// [`Grip::Edge`]; the other sides stay, and a pixel of the picture too.
+    pub fn cut(&mut self, (x, y): (i8, i8), by: f64, picture: (u32, u32)) {
+        let by = by.max(0.);
+        let far = |side: i8, whole: u32| if side > 0 { f64::from(whole) - by } else { by };
+        let to = (far(x, picture.0), far(y, picture.1));
+        self.drag(Grip::Edge(x, y), to, (0., 0.), picture, None);
+    }
+
+    /// What is cut off, in whole pixels: left, top, right, bottom.
+    pub fn margins(&self, picture: (u32, u32)) -> [u32; 4] {
+        let (left, top, width, height) = self.pixels(picture);
+        [
+            left,
+            top,
+            picture.0 - left - width,
+            picture.1 - top - height,
+        ]
+    }
+
     /// Whole pixels: left, top, width, height.
     pub fn pixels(&self, picture: (u32, u32)) -> (u32, u32, u32, u32) {
         let left = (self.left.round().max(0.) as u32).min(picture.0 - 1);
@@ -166,6 +186,15 @@ impl CropFrame {
         (left, top, right - left, bottom - top)
     }
 }
+
+/// The fields that say how much is cut off, with the edge each one moves, in
+/// the order of [`CropFrame::margins`].
+pub const MARGINS: [(&str, (i8, i8)); 4] = [
+    ("crop.left", (-1, 0)),
+    ("crop.top", (0, -1)),
+    ("crop.right", (1, 0)),
+    ("crop.bottom", (0, 1)),
+];
 
 /// Where the grid lines cross a side, from 0 to 1.
 pub fn grid(kind: usize) -> &'static [f64] {
@@ -240,6 +269,21 @@ mod tests {
         let mut f = CropFrame::whole(300, 200);
         f.set_ratio(1.);
         assert_eq!(f, frame(50., 0., 250., 200.));
+    }
+
+    #[test]
+    fn exact_margins_are_cut_and_read_back() {
+        let mut f = CropFrame::whole(300, 200);
+        for (side, by) in [((-1, 0), 10.), ((0, -1), 20.), ((1, 0), 30.), ((0, 1), 40.)] {
+            f.cut(side, by, PICTURE);
+        }
+        assert_eq!(f, frame(10., 20., 270., 160.));
+        assert_eq!(f.margins(PICTURE), [10, 20, 30, 40]);
+        // As much as there is room for, and never more than nothing back.
+        f.cut((-1, 0), 900., PICTURE);
+        assert_eq!(f.margins(PICTURE), [269, 20, 30, 40]);
+        f.cut((-1, 0), -5., PICTURE);
+        assert_eq!(f.margins(PICTURE), [0, 20, 30, 40]);
     }
 
     #[test]

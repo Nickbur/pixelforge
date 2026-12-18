@@ -7,6 +7,7 @@
 
 use super::command::Cmd;
 use super::crop::CropFrame;
+use super::queue::BUSY;
 use super::theme::{hsla, palette};
 use super::viewport::Viewport;
 use super::{Document, Outline, Workbench};
@@ -49,6 +50,7 @@ pub(crate) struct Steps {
 struct Before {
     viewport: Viewport,
     crop: Option<CropFrame>,
+    crop_exact: bool,
     outline: Option<Outline>,
     layer: usize,
 }
@@ -94,7 +96,7 @@ impl Workbench {
 
     pub(super) fn open_steps(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.work.is_some() {
-            self.say("Wait for the work in the status bar first", cx);
+            self.say(BUSY, cx);
             return;
         }
         // What is lifted becomes a step, and stands in the list.
@@ -117,6 +119,7 @@ impl Workbench {
             before: Before {
                 viewport: self.viewport,
                 crop: self.crop,
+                crop_exact: self.crop_exact,
                 outline: self.outline.clone(),
                 layer,
             },
@@ -197,6 +200,7 @@ impl Workbench {
         if let Some(Steps { before, .. }) = self.steps.take() {
             self.viewport = before.viewport;
             self.crop = before.crop;
+            self.crop_exact = before.crop_exact;
             self.outline = before.outline;
             if let Some(document) = self.document_mut() {
                 document.stack_mut().set_active(before.layer);

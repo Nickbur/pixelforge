@@ -81,7 +81,10 @@ const PACKAGE = {
 /** A build machine in memory: files by path, with what they hold. */
 function machine(
     platform,
-    { without = [], notices = 'libheif libraw_r libraw libjxl libonnxruntime msvcp140 vcruntime140 denoise.onnx' } = {},
+    {
+        without = [],
+        notices = 'libheif libraw_r libraw libjxl libonnxruntime directml msvcp140 vcruntime140 denoise.onnx',
+    } = {},
 ) {
     const mac = platform === 'darwin';
     const files = new Map();
@@ -107,6 +110,7 @@ function machine(
     for (const [library, name] of Object.entries(names)) {
         add(join(ROOT, 'native', library, mac ? 'lib' : 'bin', name), fakePe(['MSVCP140.dll']));
     }
+    if (!mac) add(join(ROOT, 'native', 'onnxruntime', 'bin', 'DirectML.dll'), fakePe(['KERNEL32.dll']));
     add(join(CRT, 'vcruntime140.dll'), fakePe([]));
     add(join(CRT, 'msvcp140.dll'), fakePe(['vcruntime140.dll']));
     const written = {};
@@ -158,7 +162,7 @@ describe('Windows libraries', () => {
             [join('/r', '14.9.0', 'x64')]: ['Microsoft.VC140.CRT'],
         };
         const io = { list: (path) => folders[path], exists: (path) => path in folders };
-        expect(crtFolder('/r', io)).toBe(join('/r', '14.50.1', 'x64', 'Microsoft.VC145.CRT'));
+        expect(crtFolder(join('/r'), io)).toBe(join('/r', '14.50.1', 'x64', 'Microsoft.VC145.CRT'));
         expect(vcRedist({ env: {}, exists: () => false })).toBeNull();
         const exec = () => 'C:\\VS\r\n';
         expect(vcRedist({ env: {}, exists: () => true, exec })).toBe(join('C:\\VS', 'VC', 'Redist', 'MSVC'));
@@ -194,8 +198,9 @@ describe('configuration', () => {
 describe('run', () => {
     it('makes the whole Windows package and the update without models', () => {
         const { code, written, copied, said } = staged('win32');
-        expect([code, said]).toEqual([0, expect.stringContaining('ok: 6 libraries and 1 models')]);
-        expect(copied.map((path) => path.split(/[\\/]/).pop())).toContain('msvcp140.dll');
+        expect([code, said]).toEqual([0, expect.stringContaining('ok: 7 libraries and 1 models')]);
+        const shipped = copied.map((path) => path.split(/[\\/]/).pop());
+        expect(shipped).toEqual(expect.arrayContaining(['msvcp140.dll', 'DirectML.dll']));
         expect(written['packager.json'].nsis['preinstall-section']).toContain('denoise.onnx');
         expect(written['packager-update.json'].nsis['preinstall-section']).toBeUndefined();
         expect(JSON.stringify(written['packager-update.json'])).not.toContain('denoise');

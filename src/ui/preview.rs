@@ -211,7 +211,7 @@ impl Workbench {
                 let effects = Effects {
                     effect: Effect::ALL[self.values.index("effect.kind")],
                     strength: part("effect.strength"),
-                    hue: crate::picture::stats::hsv(self.foreground).0,
+                    hue: self.values.number("effect.hue"),
                     mono: self
                         .values
                         .on("mono.on")
@@ -391,8 +391,12 @@ impl Workbench {
             self.say("Change a setting first", cx);
             return;
         };
-        let label = self.tool.get().label;
-        self.make(label, recipe, Self::reset_tool, window, cx);
+        let (tool, label) = (self.tool, self.tool.get().label);
+        self.in_turn(label, window, cx, move |this, window, cx| {
+            // Another tool may be in the hand by then, with settings of its own.
+            let done = move |this: &mut Self| this.reset_settings(tool);
+            this.make(label, recipe, done, window, cx);
+        });
     }
 
     /// Change the picture by a recipe, inside the selection when the picture
@@ -525,14 +529,21 @@ impl Workbench {
         self.make(label, Recipe::Tables(Box::new(tables)), |_| {}, window, cx);
     }
 
-    /// Put every setting of the active tool back to its start. A watermark's
-    /// settings stay, to be used on the next picture; only its preview goes.
+    /// Put every setting of the active tool back to its start.
     pub(super) fn reset_tool(&mut self) {
         self.overlay_tried = false;
-        if self.tool != ToolId::Overlay {
-            self.values.reset_all(self.tool.get().sections);
+        self.reset_settings(self.tool);
+    }
+
+    /// The same for any tool. A watermark's settings stay, to be used on the
+    /// next picture; only its preview goes.
+    fn reset_settings(&mut self, tool: ToolId) {
+        if tool == ToolId::Overlay {
+            self.overlay_tried = false;
+            return;
         }
-        match self.tool {
+        self.values.reset_all(tool.get().sections);
+        match tool {
             ToolId::Curves => self.curves = Default::default(),
             ToolId::Levels => self.levels = Default::default(),
             ToolId::Light => self.balance = Default::default(),

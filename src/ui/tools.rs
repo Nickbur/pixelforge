@@ -106,6 +106,16 @@ pub enum Control {
     Note(&'static str),
 }
 
+/// The histogram in Info, which no tool has.
+pub static HISTOGRAM: Section = Section {
+    title: "Histogram",
+    controls: &[choice(
+        "info.channel",
+        "Channel",
+        &["All", "Red", "Green", "Blue"],
+    )],
+};
+
 use Control::{
     Anchor, Buttons, Choice, Colours, CurveGraph, Field, LevelsGraph, Mixer, Note, Slider,
     Swatches, Switch,
@@ -197,6 +207,9 @@ const fn field(id: &'static str, label: &'static str, hint: &'static str) -> Con
 
 const SIGNED: (f32, f32) = (-100., 100.);
 const PERCENT: (f32, f32) = (0., 100.);
+/// The place of Replace hue in the choice of the effect.
+pub const REPLACE_HUE: usize = 7;
+
 pub const RESAMPLERS: &[&str] = &["Lanczos", "Bicubic", "Bilinear", "Nearest"];
 
 /// What every selection tool offers about the selection itself (SL-06 to
@@ -335,6 +348,15 @@ pub const GROUPS: &[&[Tool]] = &[
                             true,
                         ),
                         Buttons(&[Cmd::Crop, Cmd::ResetCrop]),
+                    ],
+                },
+                Section {
+                    title: "Cut off exactly",
+                    controls: &[
+                        number("crop.left", "Left", "px"),
+                        number("crop.top", "Top", "px"),
+                        number("crop.right", "Right", "px"),
+                        number("crop.bottom", "Bottom", "px"),
                     ],
                 },
                 Section {
@@ -713,6 +735,7 @@ pub const GROUPS: &[&[Tool]] = &[
                                 "Replace hue",
                             ],
                         ),
+                        slider("effect.hue", "New hue", (0., 360.), 0., "deg"),
                         slider("effect.strength", "Strength", PERCENT, 100., "%"),
                     ],
                 },
@@ -935,6 +958,7 @@ mod tests {
             ("GE-03", "warp.angle"),
             ("GE-05", "crop.grid"),
             ("GE-06", "crop.ratio"),
+            ("GE-06", "crop.left"),
             ("GE-07", "trim.by"),
             ("GE-10", "crop.lossless"),
             ("GE-12", "warp.lens"),
@@ -964,6 +988,7 @@ mod tests {
             ("AD-12", "blur.kind"),
             ("AD-13", "noise.reduce"),
             ("AD-14", "effect.kind"),
+            ("AD-14", "effect.hue"),
             ("AD-15", "light.shadows"),
             ("AD-16", "light.local"),
             ("AD-17", "vignette.radius"),

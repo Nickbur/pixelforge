@@ -3,13 +3,14 @@
 //! wells, graphs.
 
 use super::command::Cmd;
+use super::crop::MARGINS;
 use super::run::needs_picture;
 use super::theme::{MONO, hsla, palette, tabular_numbers};
-use super::tools::{Control, Section, ToolId};
+use super::tools::{Control, REPLACE_HUE, Section, ToolId};
 use super::values::Value;
 use super::{Drag, Track, Workbench};
 use crate::assets::icon;
-use crate::picture::stats::{self, Histogram};
+use crate::picture::stats;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
@@ -50,6 +51,16 @@ pub(super) const SWATCHES: [u32; 32] = [
 fn rgba(colour: Rgba<u8>) -> Hsla {
     let [r, g, b, _] = colour.0;
     hsla(u32::from_be_bytes([0, r, g, b]))
+}
+
+/// A small square of a colour, next to its numbers.
+pub(super) fn sample(colour: Rgba<u8>, cx: &App) -> Div {
+    div()
+        .size(px(11.))
+        .flex_none()
+        .border_1()
+        .border_color(hsla(palette(cx).input))
+        .bg(rgba(colour))
 }
 
 /// What a slider's positions mean.
@@ -258,6 +269,7 @@ impl Workbench {
             Some("blur.angle") => self.values.index("blur.kind") == 2,
             Some("mark.text") => self.values.index("mark.kind") == 0,
             Some("mono.red" | "mono.green" | "mono.blue") => self.values.on("mono.on"),
+            Some("effect.hue") => self.values.index("effect.kind") == REPLACE_HUE,
             _ => true,
         }
     }
@@ -345,7 +357,13 @@ impl Workbench {
                     .child(div().text_color(hsla(p.muted)).child(label))
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .font_features(tabular_numbers())
+                            .when(id == "effect.hue", |row| {
+                                row.child(sample(stats::from_hsv(value, 100., 100.), cx))
+                            })
                             .child(written(value, scale)),
                     ),
             )
@@ -694,7 +712,12 @@ impl Workbench {
             return;
         };
         let (_, _, width, height) = frame.pixels(picture);
-        for (id, side) in [("crop.width", width), ("crop.height", height)] {
+        let margins = MARGINS.map(|(id, _)| id).into_iter();
+        let margins = margins.zip(frame.margins(picture));
+        for (id, side) in [("crop.width", width), ("crop.height", height)]
+            .into_iter()
+            .chain(margins)
+        {
             let typing = self
                 .fields
                 .get(id)
@@ -816,47 +839,6 @@ impl Workbench {
 
     // Graphs
 
-    /// The three channels as bars over each other, from dark to light.
-    pub(super) fn histogram(&self, height: f32, cx: &App) -> Div {
-        const BARS: usize = 64;
-        let p = palette(cx);
-        let channels = self.document().map(|document| {
-            // Levels change the active layer, so they show what it has.
-            let own = document.layer_histogram.as_ref().filter(|_| !self.info);
-            let Histogram { red, green, blue } = &**own.unwrap_or(&document.histogram);
-            [
-                (Histogram::bars(red, BARS), 0xE0604F),
-                (Histogram::bars(green, BARS), 0x62A85A),
-                (Histogram::bars(blue, BARS), 0x4F8FCB),
-            ]
-        });
-        div()
-            .w_full()
-            .h(px(height))
-            .bg(hsla(p.display))
-            .border_1()
-            .border_color(hsla(p.line))
-            .children(channels.map(|channels| {
-                canvas(
-                    |_, _, _| {},
-                    move |area, _, window, _| {
-                        let width = area.size.width / BARS as f32;
-                        for (bars, colour) in &channels {
-                            for (index, level) in bars.iter().enumerate() {
-                                let tall = area.size.height * *level;
-                                let bar = Bounds::new(
-                                    point(area.left() + width * index as f32, area.bottom() - tall),
-                                    size(width, tall),
-                                );
-                                window.paint_quad(fill(bar, hsla(*colour).opacity(0.5)));
-                            }
-                        }
-                    },
-                )
-                .size_full()
-            }))
-    }
-
     /// The histogram with the black point, the middle and the white point
     /// under it.
     fn levels_graph(&self, cx: &mut Context<Self>) -> Div {
@@ -872,7 +854,7 @@ impl Workbench {
         div()
             .flex()
             .flex_col()
-            .child(self.histogram(96., cx))
+            .child(self.histogram(96., 0, None, cx))
             .child(
                 canvas(
                     |_, _, _| {},
