@@ -6,7 +6,7 @@
 use super::command::{Cmd, Run, bindings};
 use super::crop::CropFrame;
 use super::dialogs::{Dialog, Then};
-use super::tools::{GROUPS, ToolId};
+use super::tools::{GROUPS, REPLACE_HUE, ToolId};
 use super::values::Value;
 use super::viewport::Fit;
 use super::{Shown, Workbench, menus, theme};
@@ -726,6 +726,97 @@ fn a_ratio_and_typed_sides_shape_the_frame() {
     assert_eq!(
         window.read(|this| this.crop),
         Some(CropFrame::whole(400, 200))
+    );
+}
+
+#[test]
+fn margins_are_typed_and_follow_the_frame() {
+    let mut window = Window::with("margins", &[("a.png", 400, 200)]);
+    window.without_layers();
+    window.keys("c");
+    for (field, by) in [
+        ("crop.left", "30"),
+        ("crop.top", "20"),
+        ("crop.right", "50"),
+        ("crop.bottom", "10"),
+    ] {
+        window.type_into(field, by);
+    }
+    let frame = window.read(|this| this.crop.unwrap());
+    assert_eq!(frame.margins((400, 200)), [30, 20, 50, 10]);
+    let field = |window: &mut Window, id| {
+        let text = window
+            .workbench
+            .read_with(&window.cx, |this, cx| this.field_text(id, cx));
+        text.parse::<u32>().unwrap()
+    };
+    assert_eq!(field(&mut window, "crop.width"), 320);
+    window.type_into("crop.width", "100");
+    assert_eq!(field(&mut window, "crop.right"), 270, "what is left of it");
+    window.keys("enter");
+    assert_eq!(window.size(), (100, 170));
+    assert_eq!(pixel(&mut window, 0, 0), [30, 20, 0, 255]);
+    let now = field(&mut window, "crop.width");
+    assert_eq!(now, 100, "the field typed in follows the new frame");
+    window.type_into("crop.bottom", "9");
+    window.keys("enter");
+    assert_eq!(window.size(), (100, 161));
+    assert_eq!(field(&mut window, "crop.bottom"), 0);
+}
+
+#[test]
+fn typed_margins_are_exact_on_a_jpeg_too() {
+    let mut window = Window::with("margins-jpeg", &[("a.jpg", 64, 48)]);
+    window.run(Cmd::Tool(ToolId::Crop));
+    window.type_into("crop.left", "10");
+    window.click("Crop");
+    assert_eq!(window.size(), (54, 48), "not moved out to the blocks");
+    // The file has to be encoded by now, so no frame goes by the blocks.
+    window.update(|this, _, _| this.crop.as_mut().unwrap().left = 19.);
+    window.click("Crop");
+    assert_eq!(window.size(), (54 - 19, 48));
+}
+
+#[test]
+fn the_histogram_shows_one_channel_and_what_the_pointer_is_on() {
+    let mut window = Window::with("histogram", &[("a.png", 256, 100)]);
+    window.run(Cmd::Info);
+    assert_eq!(window.read(|this| this.bar), None);
+    let at = window.inside("histogram", 0.26, 0.5);
+    window.hover(at);
+    assert_eq!(window.read(|this| this.bar), Some(16));
+    window.click("info.channel.2");
+    assert_eq!(
+        window.read(|this| this.value("info.channel")),
+        Value::Index(2)
+    );
+    let away = window.place("canvas").center();
+    window.hover(away);
+    assert_eq!(window.read(|this| this.bar), None);
+}
+
+#[test]
+fn replace_hue_has_its_own_colour_that_starts_with_the_one_at_hand() {
+    let mut window = Window::with("hue", &[("a.png", 200, 100)]);
+    window.run(Cmd::Tool(ToolId::Effects));
+    assert!(!window.is_drawn("effect.hue"), "no other effect has one");
+    window.update(|this, window, cx| {
+        this.foreground = image::Rgba([0, 0, 200, 255]);
+        this.set_value("effect.kind", Value::Index(REPLACE_HUE), window, cx);
+    });
+    assert!(window.is_drawn("effect.hue"));
+    let hue = window.read(|this| this.value("effect.hue"));
+    assert_eq!(hue, Value::Number(240.));
+    window.update(|this, window, cx| {
+        this.set_value("effect.hue", Value::Number(120.), window, cx);
+    });
+    let colour = window.read(|this| this.foreground.0);
+    assert_eq!(colour, [0, 0, 200, 255], "the brush keeps its color");
+    window.run(Cmd::Apply);
+    let [red, green, blue, _] = pixel(&mut window, 180, 10);
+    assert!(
+        green > 150 && green > red && red == blue,
+        "{red} {green} {blue}"
     );
 }
 

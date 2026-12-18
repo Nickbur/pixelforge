@@ -48,7 +48,7 @@ impl Workbench {
         let width = held_width(self.settings.panel_width, room);
         let height = self.work_height(window);
         let above = if self.info {
-            Some(self.info_panel(cx))
+            Some(self.info_panel(window, cx))
         } else if self.editor && self.panel_open && !self.tool.get().sections.is_empty() {
             Some(self.tool_settings(width, window, cx))
         } else {

@@ -2,6 +2,7 @@
 //! comes back as one step of the history. Selections live here too.
 
 use super::command::Cmd;
+use super::queue::BUSY;
 use super::{Outline, Workbench};
 use crate::engine::Area;
 use crate::engine::history::{Change, History, Redraw};
@@ -34,7 +35,8 @@ impl Workbench {
     }
 
     /// Run `make` off the main thread, then `done` with what it made. One
-    /// piece of work at a time; Cancel drops it.
+    /// piece of work at a time; Cancel drops it. What can wait comes here in its
+    /// turn (`queue.rs`).
     pub(super) fn work_on<T: Send + 'static>(
         &mut self,
         label: impl Into<String>,
@@ -44,8 +46,12 @@ impl Workbench {
         done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if self.work.is_some() {
+            if !self.opening {
+                self.say(BUSY, cx);
+            }
             return;
         }
+        let page = self.page();
         let job = Job::default();
         let id = self.begin_work(label.into(), Some(job.clone()), cx);
         let work = cx.background_spawn(async move { make(&job) });
@@ -54,10 +60,12 @@ impl Workbench {
             let _ = this.update_in(cx, |this, window, cx| {
                 // A result that another picture or Cancel has overtaken is of
                 // no use.
-                if this.finish_work(id)
-                    && let Ok(made) = made
-                {
-                    done(this, made, window, cx);
+                if this.finish_work(id) {
+                    if let Ok(made) = made {
+                        this.go_to_page(page);
+                        done(this, made, window, cx);
+                    }
+                    this.start_next(window, cx);
                 }
                 cx.notify();
             });
@@ -70,6 +78,15 @@ impl Workbench {
         let Some(size) = self.picture_size() else {
             return;
         };
+        if self.work.is_some() {
+            let shapes = self.shapes;
+            return self.wait_turn(edit.label(), cx, move |this, window, cx| {
+                if matches!(edit, Edit::Crop(..)) && this.shapes != shapes {
+                    return this.say("The picture has another shape now: crop it again", cx);
+                }
+                this.change(edit, window, cx);
+            });
+        }
         let make = move |pixels: &RgbaImage, bottom: bool, _: &Job| {
             Ok(if bottom { edit } else { edit.over() }.apply(pixels))
         };
@@ -271,6 +288,7 @@ impl Workbench {
             Redraw::Whole => {
                 document.tiles.clear(window);
                 let (width, height) = document.stack().size();
+                self.shapes += 1;
                 self.viewport.set_picture(width, height);
                 self.outline = None;
                 self.pointer = None;

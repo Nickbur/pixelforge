@@ -12,6 +12,7 @@ mod dialogs;
 mod editing;
 mod files;
 mod guides;
+mod histogram;
 mod keys;
 mod layering;
 #[cfg(test)]
@@ -28,6 +29,9 @@ mod pen;
 mod picture_tests;
 mod pointer;
 mod preview;
+mod queue;
+#[cfg(test)]
+mod queue_tests;
 mod retouch;
 mod run;
 mod saving;
@@ -64,7 +68,7 @@ use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::*;
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -282,6 +286,14 @@ pub struct Workbench {
     /// place; another edit has to wait.
     work: Option<u64>,
     works: u64,
+    /// The work is the opening of a picture.
+    opening: bool,
+    /// What the work was asked for by, when that was a command or Apply.
+    asked: Option<&'static str>,
+    waiting: VecDeque<queue::Waiting>,
+    /// Counts the times the picture got another shape: a place on it from
+    /// before means nothing after.
+    shapes: u64,
     viewport: Viewport,
     pub(crate) compare: Option<Compare>,
 
@@ -312,6 +324,8 @@ pub struct Workbench {
     /// The next line drawn is the horizon.
     horizon: bool,
     pub(crate) crop: Option<CropFrame>,
+    /// The frame has typed margins: it isn't moved out to the blocks of a JPEG.
+    crop_exact: bool,
     pub(crate) outline: Option<Outline>,
     /// The marching line of the selection, or the red film of the quick mask,
     /// as it was last drawn.
@@ -387,6 +401,8 @@ pub struct Workbench {
     canvas: Bounds<Pixels>,
     scale: f32,
     tracks: HashMap<&'static str, Track>,
+    /// The bar of the histogram under the pointer.
+    bar: Option<usize>,
     updates: updates::Updates,
     /// Which groups of file types are Pixelforge's, as Settings last saw it.
     types: [bool; 4],
@@ -427,6 +443,10 @@ impl Workbench {
             generation: 0,
             work: None,
             works: 0,
+            opening: false,
+            asked: None,
+            waiting: VecDeque::new(),
+            shapes: 0,
             viewport: Viewport::new(),
             compare: None,
             editor: false,
@@ -447,6 +467,7 @@ impl Workbench {
             quad: None,
             horizon: false,
             crop: None,
+            crop_exact: false,
             outline: None,
             film: overlay::Film::default(),
             quick_mask: false,
@@ -491,6 +512,7 @@ impl Workbench {
             canvas: Bounds::default(),
             scale: 1.,
             tracks: HashMap::new(),
+            bar: None,
             updates: updates::Updates::default(),
             types: [false; 4],
             _appearance: appearance,
@@ -553,6 +575,7 @@ impl Workbench {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        self.waiting.clear();
         let id = self.begin_work(format!("Opening {name}"), None, cx);
         let work = cx.background_spawn(async move {
             let loaded = load(&path);
@@ -671,6 +694,8 @@ impl Workbench {
         self.works += 1;
         let id = self.works;
         self.work = Some(id);
+        self.opening = job.is_none();
+        self.asked = None;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor().timer(SHOW_WORK_AFTER).await;
@@ -701,6 +726,7 @@ impl Workbench {
             return false;
         }
         self.work = None;
+        self.opening = false;
         self.task = None;
         true
     }
@@ -718,6 +744,7 @@ impl Workbench {
 
     /// The words about the viewer's frame go along with it.
     fn drop_frame(&mut self) {
+        self.crop_exact = false;
         if self.crop.take().is_some() && !self.editor {
             self.notice = None;
         }

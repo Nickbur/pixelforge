@@ -2,6 +2,7 @@
 //! the pointer (spec VW-09).
 
 use image::{Rgba, RgbaImage};
+use std::ops::RangeInclusive;
 
 /// How many pixels have each value, per channel.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +17,10 @@ pub struct Histogram {
 const SAMPLES: usize = 2_000_000;
 
 impl Histogram {
+    pub fn channels(&self) -> [&[u32; 256]; 3] {
+        [&self.red, &self.green, &self.blue]
+    }
+
     pub fn of(pixels: &RgbaImage) -> Histogram {
         let mut histogram = Histogram {
             red: [0; 256],
@@ -47,6 +52,32 @@ impl Histogram {
             .map(|sum| if highest > 0. { sum / highest } else { 0. })
             .collect()
     }
+}
+
+/// The middle of a channel in two ways: the mean, and the value half of the
+/// pixels don't reach. `None` when every pixel is clear.
+pub fn middle(channel: &[u32; 256]) -> Option<(f64, usize)> {
+    let total: u64 = channel.iter().map(|count| u64::from(*count)).sum();
+    let sum: f64 = (0..)
+        .zip(channel)
+        .map(|(value, n)| f64::from(value) * f64::from(*n))
+        .sum();
+    let mut seen = 0;
+    let median = channel.iter().position(|count| {
+        seen += u64::from(*count);
+        seen * 2 > total
+    })?;
+    Some((sum / total as f64, median))
+}
+
+/// The part of the pixels whose value lies in `values`, in percent.
+pub fn share(channel: &[u32; 256], values: RangeInclusive<usize>) -> f64 {
+    let count = |part: &[u32]| part.iter().map(|n| f64::from(*n)).sum::<f64>();
+    let total = count(channel);
+    if total == 0. {
+        return 0.;
+    }
+    100. * count(&channel[values]) / total
 }
 
 /// How far two pictures of one size differ at every pixel (spec VW-04): black
@@ -124,6 +155,17 @@ mod tests {
         let bars = Histogram::bars(&histogram.red, 64);
         assert_eq!((bars.len(), bars[50], bars[0]), (64, 1., 0.));
         assert_eq!(Histogram::bars(&[0; 256], 4), [0.; 4]);
+    }
+
+    #[test]
+    fn a_channel_has_a_middle_and_shares() {
+        let mut channel = [0; 256];
+        (channel[10], channel[20], channel[250]) = (2, 5, 1);
+        let (mean, median) = middle(&channel).unwrap();
+        assert_eq!((mean, median), (46.25, 20));
+        assert_eq!(share(&channel, 8..=11), 25.);
+        assert_eq!(share(&channel, 0..=255), 100.);
+        assert_eq!((middle(&[0; 256]), share(&[0; 256], 0..=9)), (None, 0.));
     }
 
     #[test]

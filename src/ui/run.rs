@@ -2,12 +2,12 @@
 
 use super::command::Cmd;
 use super::controls::{Pick, PickFont};
-use super::crop::CropFrame;
+use super::crop::{CropFrame, MARGINS};
 use super::dialogs::{self, Dialog, Then};
 use super::files::{Question, ask_for_file};
 use super::saving::Saving;
 use super::theme;
-use super::tools::{RESAMPLERS, ToolId};
+use super::tools::{REPLACE_HUE, RESAMPLERS, ToolId};
 use super::values::Value;
 use super::viewport::Fit;
 use super::{Outline, Task, Workbench};
@@ -56,6 +56,11 @@ impl Workbench {
         if self.lifted.is_some() && !leaves_lifted(cmd) && !resets_move {
             self.settle_lifted(window, cx);
         }
+        self.do_or_queue(cmd, window, cx);
+    }
+
+    /// The command itself. `run` is what keys, menus and buttons call.
+    pub(super) fn perform(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Cmd::Cut | Cmd::Copy => self.copy(cmd == Cmd::Cut, window, cx),
             Cmd::Paste => self.paste(window, cx),
@@ -213,7 +218,7 @@ impl Workbench {
             Cmd::FrameForward => self.step_frame(1, cx),
             Cmd::Tool(tool) => self.take_tool(tool, window, cx),
             Cmd::Apply => self.apply(window, cx),
-            Cmd::Reset if resets_move && self.values.index("move.what") == 0 => {
+            Cmd::Reset if self.tool == ToolId::Move && self.values.index("move.what") == 0 => {
                 self.reset_move(window, cx);
             }
             Cmd::Reset => {
@@ -244,6 +249,7 @@ impl Workbench {
                     job.cancel();
                     self.work = None;
                     self.say("Cancelled", cx);
+                    self.start_next(window, cx);
                 }
             }
             Cmd::CutOut | Cmd::RemoveObject | Cmd::Upscale | Cmd::Denoise | Cmd::Colorize => {
@@ -411,22 +417,30 @@ impl Workbench {
             self.say("Drag the frame's edges first, then press Enter", cx);
             return;
         }
+        // A field typed in shows what was typed as long as it has the keys.
+        window.focus(&self.focus, cx);
         self.change(Edit::Crop(x, y, width, height), window, cx);
     }
 
     /// The crop with its corner moved out to the JPEG's blocks, when the switch
     /// is on and nothing so far needs the picture encoded again (spec GE-10).
+    /// Typed margins are kept as they are (spec GE-06).
     pub(super) fn on_blocks(&self, crop: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
         let turns = self.document().and_then(|d| d.history.turns());
         let block = self.document().and_then(|d| d.picture.block);
-        let (Some(turns), Some((mut across, mut down)), true) =
-            (turns, block, self.values.on("crop.lossless"))
-        else {
+        let (Some(turns), Some((mut across, mut down)), true) = (
+            turns,
+            block,
+            self.values.on("crop.lossless") && !self.crop_exact,
+        ) else {
             return crop;
         };
-        let quarter = |turn: &&Turn| matches!(turn, Turn::Left | Turn::Right);
-        if turns.iter().filter(quarter).count() % 2 == 1 {
-            std::mem::swap(&mut across, &mut down);
+        for turn in turns {
+            match turn {
+                Turn::Left | Turn::Right => std::mem::swap(&mut across, &mut down),
+                Turn::Crop(x, y, ..) if x % across != 0 || y % down != 0 => return crop,
+                _ => {}
+            }
         }
         let (x, y, width, height) = crop;
         let (left, top) = (x / across * across, y / down * down);
@@ -723,6 +737,15 @@ impl Workbench {
                     frame.bottom = (frame.top + height.max(1.)).min(f64::from(picture.1));
                 }
             }
+            _ if let Some((_, side)) = MARGINS.iter().find(|(margin, _)| *margin == id) => {
+                let typed = self.field_number(id, cx);
+                if let (Some(picture), Some(frame), Some(by)) =
+                    (self.picture_size(), &mut self.crop, typed)
+                {
+                    frame.cut(*side, by, picture);
+                    self.crop_exact = true;
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -896,8 +919,10 @@ impl Workbench {
             "cutout.threshold" | "cutout.feather" | "cutout.hair" | "cutout.result" => {
                 self.recut(window, cx);
             }
-            "effect.kind" if self.values.index(id) == 7 => {
-                self.say("The new hue is the foreground color's", cx);
+            // The hue starts as the one at hand, picked from the picture perhaps.
+            "effect.kind" if self.values.index(id) == REPLACE_HUE => {
+                let (hue, ..) = stats::hsv(self.foreground);
+                self.values.set("effect.hue", Value::Number(hue.round()));
             }
             _ => self.keep_part(id),
         }

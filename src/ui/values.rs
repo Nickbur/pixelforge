@@ -2,7 +2,7 @@
 //! set to. A value not touched yet has the start its control names.
 
 use super::dialogs;
-use super::tools::{Control, GROUPS, Section};
+use super::tools::{Control, GROUPS, HISTOGRAM, Section};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -24,6 +24,7 @@ static STARTS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         .flat_map(|tool| tool.sections.iter());
     tools
         .chain(dialogs::sections())
+        .chain([&HISTOGRAM])
         .flat_map(|section| section.controls.iter())
         .filter_map(|control| {
             let value = match control {
@@ -38,7 +39,7 @@ static STARTS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         .collect()
 });
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Values {
     changed: HashMap<&'static str, Value>,
 }
