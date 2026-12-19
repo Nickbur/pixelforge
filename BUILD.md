@@ -153,9 +153,10 @@ cargo packager --config target/package/packager.json --release --formats app,dmg
 The packages land in `target/packages`.
 
 - **Windows:** a per-user installer, made from `packaging/windows/installer.nsi` (cargo-packager's template with
-  Pixelforge's changes, each marked `Pixelforge:`). It asks a running Pixelforge to quit with `pixelforge --quit` before
-  it replaces files, and runs `pixelforge --register-file-types`, which lists Pixelforge in Open with and in Default
-  apps. The uninstaller takes all of it away. The DLLs include Microsoft's C++ runtime, from Visual Studio's
+  Pixelforge's changes, each marked `Pixelforge:`). It asks a running Pixelforge to quit with `pixelforge --quit` and waits
+  for its process to end before it replaces files. With unsaved changes a silent or passive install stops with exit code 1
+  and leaves Pixelforge open. Then it runs `pixelforge --register-file-types`, which lists Pixelforge in Open with and in
+  Default apps. The uninstaller takes all of it away. The DLLs include Microsoft's C++ runtime, from Visual Studio's
   redistributable folder. A new cargo-packager version means comparing its template with this one.
 - **macOS:** `Pixelforge.app` and a `.dmg`. Packaging needs a Developer ID Application certificate in
   `APPLE_CERTIFICATE` and `APPLE_CERTIFICATE_PASSWORD`, and an App Store Connect API key for notarization in
