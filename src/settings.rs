@@ -1,5 +1,6 @@
 //! The user's settings, kept as JSON in the data folder (spec UX-07).
 
+use crate::window_frame::Frame;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -89,6 +90,8 @@ pub struct Settings {
     pub fast_model: bool,
     /// Ask GitHub for a newer version at every start (spec CQ-05).
     pub updates: bool,
+    /// Where the window was when it was closed.
+    pub window: Option<Frame>,
     /// The user's own palette as hex codes; empty for the standard one.
     pub palette: Vec<String>,
     /// The user's own keys by the name of their command; an empty one takes
@@ -119,6 +122,7 @@ impl Default for Settings {
             full_preview: false,
             fast_model: false,
             updates: false,
+            window: None,
             palette: Vec::new(),
             keys: BTreeMap::new(),
         }
@@ -156,6 +160,7 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::testing::Folder;
+    use crate::window_frame::Fills;
 
     #[test]
     fn settings_survive_a_restart() {
@@ -165,6 +170,14 @@ mod tests {
             appearance: Appearance::Light,
             wheel: Wheel::Pictures,
             slideshow_seconds: 7.5,
+            window: Some(Frame {
+                x: -1720.5,
+                width: 1280.,
+                height: 930.,
+                fills: Fills::Desktop,
+                monitor: Some(u64::MAX),
+                ..Frame::default()
+            }),
             ..Settings::default()
         };
         settings.save(&path).unwrap();

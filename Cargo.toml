@@ -139,8 +139,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
-# Windows-only: pens, media keys, the colour of a place on the screen, and the
-# registry for the file types and the installed copy.
+# Windows-only: pens, media keys, the colour of a place on the screen, where the
+# window stands, and the registry for the file types and the installed copy.
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 winreg = "0.56.0"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

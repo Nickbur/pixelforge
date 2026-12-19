@@ -1905,6 +1905,7 @@ fn settings_work_at_once_and_are_saved() {
             slideshow_seconds: 60.,
             slideshow_repeat: false,
             slideshow_shuffle: true,
+            window: window.read(|this| this.settings.window),
             ..Settings::default()
         }
     );
@@ -1915,6 +1916,31 @@ fn settings_work_at_once_and_are_saved() {
     window.run(Cmd::ZoomIn);
     window.open(path);
     assert_eq!(window.read(|this| this.viewport.zoom()), 1.5);
+}
+
+/// The window opens again as it was closed, and a slideshow is no state to
+/// come back to.
+#[test]
+fn the_window_keeps_its_place_for_the_next_start() {
+    let mut window = Window::with("place", &[("a.png", 40, 30), ("b.png", 40, 30)]);
+    let kept = |window: &mut Window| {
+        let saved = Settings::load(&window.folder.0.join("settings.json"));
+        saved.window.map(|frame| (frame.width, frame.height))
+    };
+    window.cx.simulate_resize(size(px(1111.), px(777.)));
+    window.settle();
+    assert_ne!(kept(&mut window), Some((1111., 777.)), "not while it moves");
+    window
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    window.settle();
+    assert_eq!(kept(&mut window), Some((1111., 777.)));
+    window.run(Cmd::Slideshow);
+    window.cx.simulate_resize(size(px(1920.), px(1080.)));
+    window.settle();
+    assert!(window.update(|this, window, cx| this.may_close(window, cx)));
+    assert_eq!(kept(&mut window), Some((1111., 777.)), "as before the show");
 }
 
 #[test]
