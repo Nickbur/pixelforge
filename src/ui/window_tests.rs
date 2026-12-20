@@ -230,12 +230,21 @@ impl Window {
     /// Turn the mouse wheel by whole notches, up above zero.
     pub fn spin(&mut self, notches: f32, modifiers: Modifiers) {
         let position = self.place("canvas").center();
-        self.cx.simulate_event(ScrollEvent {
-            position,
-            delta: ScrollDelta::Lines(point(0., notches / wheel::in_notches(1.))),
-            modifiers,
-            ..Default::default()
-        });
+        // Windows tells a fast spin in one event, macOS sends one for a notch.
+        let events = if cfg!(windows) {
+            1.
+        } else {
+            notches.abs().ceil()
+        };
+        let lines = notches / events / wheel::in_notches(1.);
+        for _ in 0..events as u32 {
+            self.cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., lines)),
+                modifiers,
+                ..Default::default()
+            });
+        }
         self.settle();
     }
 
