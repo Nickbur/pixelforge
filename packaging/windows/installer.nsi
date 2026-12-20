@@ -454,6 +454,22 @@ SectionEnd
 {{unescape_newlines preinstall_section}}
 {{/if}}
 
+; Pixelforge: a copy that has quit is done with its data, but Windows needs a moment
+; longer to end the process and to let go of its file. Without the wait the
+; check below finds it, can't end what is already ending and gives up.
+!macro WaitForProcessToEnd
+  StrCpy $1 0
+  ${Do}
+    nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+    Pop $R0
+    ${If} $R0 <> 0
+      ${ExitDo}
+    ${EndIf}
+    Sleep 100
+    IntOp $1 $1 + 1
+  ${LoopUntil} $1 >= 100
+!macroend
+
 !macro CheckIfAppIsRunning
   nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
   Pop $R0
@@ -490,9 +506,21 @@ Section Install
 
   ; Pixelforge: ask a running Pixelforge to quit the normal way first, so it
   ; asks about unsaved changes before the files are replaced. `--quit` waits up
-  ; to 20 seconds; only a copy that doesn't answer reaches the check below.
-  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 +2
-    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
+  ; to 20 seconds and fails when the copy is still there: the question about the
+  ; changes waits for an answer. An installer nobody watches stops then, as
+  ; ending the program would lose them; the other one asks with the check below.
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit' $0
+    ${If} $0 <> 0
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode == 1
+        SetErrorLevel 1
+        Abort "$(appRunning)"
+      ${EndIf}
+    ${Else}
+      !insertmacro WaitForProcessToEnd
+    ${EndIf}
+  ${EndIf}
 
   !insertmacro CheckIfAppIsRunning
 
@@ -619,9 +647,21 @@ Function un.SkipIfPassive
 FunctionEnd
 
 Section Uninstall
-  ; Pixelforge: quit a running Pixelforge the normal way first, as the Install section does.
-  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 +2
-    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
+  ; Pixelforge: quit a running Pixelforge the normal way first, as the Install section
+  ; does. The installer of a new version runs this one without a page, so it
+  ; stops as well when there are unsaved changes.
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit' $0
+    ${If} $0 <> 0
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode == 1
+        SetErrorLevel 1
+        Abort "$(appRunning)"
+      ${EndIf}
+    ${Else}
+      !insertmacro WaitForProcessToEnd
+    ${EndIf}
+  ${EndIf}
 
   ; Pixelforge: a real uninstall takes away the file types the installer
   ; registered; they would point at a program that is gone. An old version

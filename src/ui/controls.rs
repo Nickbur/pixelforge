@@ -134,6 +134,7 @@ impl Workbench {
             .when(active, |button| button.bg(hsla(p.selected)))
             .when(usable, |button| {
                 button
+                    .cursor_pointer()
                     .hover(|style| style.bg(hsla(p.hover)))
                     .active(|style| style.bg(hsla(p.selected)))
                     .on_click(cx.listener(move |this, _, window, cx| this.run(cmd, window, cx)))
@@ -200,6 +201,7 @@ impl Workbench {
             .border_1()
             .border_color(hsla(p.line))
             .bg(hsla(p.body))
+            .cursor_pointer()
             .hover(|style| style.bg(hsla(p.hover)))
             .active(|style| style.bg(hsla(p.selected)))
             .on_click(on_click)
@@ -227,6 +229,7 @@ impl Workbench {
             .bg(hsla(p.accent))
             .text_color(hsla(p.accent_fg))
             .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
             .hover(|style| style.opacity(0.9))
             .active(|style| style.opacity(0.8))
             .on_click(on_click)
@@ -491,6 +494,7 @@ impl Workbench {
                     .when(active, |part| {
                         part.bg(hsla(p.selected)).text_color(hsla(p.accent))
                     })
+                    .cursor_pointer()
                     .when(!active, |part| part.hover(|style| style.bg(hsla(p.hover))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_value(id, Value::Index(index), window, cx);
@@ -516,6 +520,7 @@ impl Workbench {
                 .justify_between()
                 .border_1()
                 .border_color(hsla(p.input))
+                .cursor_pointer()
                 .hover(|style| style.bg(hsla(p.hover)))
                 .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                     let mut menu = NativeMenu::new();
@@ -597,6 +602,7 @@ impl Workbench {
                     .justify_center()
                     .border_1()
                     .border_color(hsla(p.line))
+                    .cursor_pointer()
                     .hover(|style| style.bg(hsla(p.hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_value(id, Value::Index(index), window, cx);
@@ -821,6 +827,7 @@ impl Workbench {
                             .bg(rgba(colour))
                             .border_1()
                             .border_color(hsla(p.line))
+                            .cursor_pointer()
                             .hover(|style| style.border_color(hsla(p.accent)))
                             .on_mouse_down(
                                 MouseButton::Right,

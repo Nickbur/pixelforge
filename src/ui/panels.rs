@@ -231,6 +231,7 @@ impl Workbench {
             .justify_center()
             .when(free, |button| {
                 button
+                    .cursor_pointer()
                     .hover(|style| style.bg(hsla(p.hover)))
                     .active(|style| style.bg(hsla(p.selected)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -724,6 +725,7 @@ fn status_link(id: &'static str, label: &'static str, cx: &App) -> Stateful<Div>
         .debug_selector(move || id.to_string())
         .px(px(6.))
         .text_color(hsla(p.accent))
+        .cursor_pointer()
         .hover(|style| style.bg(hsla(p.hover)))
         .child(label)
 }

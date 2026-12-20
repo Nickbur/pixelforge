@@ -1,0 +1,52 @@
+name: Bug
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Security issues don't belong here: [report them privately](https://github.com/Nickbur/pixelforge/security/advisories/new).
+    - type: input
+      id: version
+      attributes:
+          label: Version
+          description: Settings, About shows it.
+          placeholder: 1.0.0
+      validations:
+          required: true
+    - type: dropdown
+      id: system
+      attributes:
+          label: System
+          options:
+              - Windows 11
+              - Windows 10
+              - macOS on Apple Silicon
+      validations:
+          required: true
+    - type: textarea
+      id: what
+      attributes:
+          label: What happens
+          description: And what should happen instead?
+      validations:
+          required: true
+    - type: textarea
+      id: steps
+      attributes:
+          label: Steps
+          description: |
+              If it happens with one picture only: its format and its size in pixels. A picture you may share helps most.
+          placeholder: |
+              1.
+              2.
+              3.
+      validations:
+          required: true
+    - type: textarea
+      id: log
+      attributes:
+          label: Log
+          description: |
+              The last lines of `%APPDATA%\burakov\Pixelforge\data\pixelforge.log`, on macOS `~/Library/Application Support/net.burakov.Pixelforge/pixelforge.log`. Look it over first: it can contain names of your files.
+          render: text

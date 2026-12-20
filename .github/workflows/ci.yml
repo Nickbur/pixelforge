@@ -1,7 +1,6 @@
 # The same gate as `npm run build`, for every push and pull request, on both
 # systems Pixelforge runs on. Pull requests from forks run here too: this workflow
-# reads no secrets and writes nothing. It waits until the repository is public:
-# only then are GitHub's machines free.
+# reads no secrets and writes nothing.
 name: CI
 
 on:
@@ -23,7 +22,8 @@ env:
 jobs:
     build:
         name: Build (${{ matrix.os }})
-        if: ${{ !github.event.repository.private }}
+        # A pull request from develop holds what the push to develop has checked already.
+        if: github.event.pull_request.head.label != format('{0}:develop', github.repository_owner)
         strategy:
             fail-fast: false
             matrix:

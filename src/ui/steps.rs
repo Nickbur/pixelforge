@@ -249,6 +249,7 @@ impl Workbench {
                     .when(open.is_some(), |arrow| arrow.bg(hsla(p.selected)))
                     .when(usable, |arrow| {
                         arrow
+                            .cursor_pointer()
                             .hover(|style| style.bg(hsla(p.hover)))
                             .active(|style| style.bg(hsla(p.selected)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -291,6 +292,7 @@ impl Workbench {
                 .when(goes, |row| {
                     row.bg(hsla(p.selected)).text_color(hsla(p.accent))
                 })
+                .cursor_pointer()
                 .on_hover(cx.listener(move |this, over: &bool, window, cx| {
                     if *over {
                         this.show_step(index + 1, window, cx);

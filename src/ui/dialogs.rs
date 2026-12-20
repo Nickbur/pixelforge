@@ -258,7 +258,7 @@ pub const SETTINGS: [(&str, &[Section]); 5] = [
                         "A picture opens",
                         &["Fitted", "Actual size", "As before"],
                     ),
-                    choice("settings.wheel", "Mouse wheel", &["Zooms", "Next picture"]),
+                    choice("settings.wheel", "Mouse wheel", &["Next picture", "Zooms"]),
                     switch("settings.pixels", "Pixel grid from 800%", true),
                 ],
             ),

@@ -42,6 +42,7 @@ pub mod tools;
 mod updates;
 mod values;
 mod viewport;
+mod wheel;
 #[cfg(test)]
 mod window_tests;
 
@@ -58,6 +59,7 @@ use crate::picture::folder::Siblings;
 use crate::picture::stats::Histogram;
 use crate::picture::{Kind, Picture};
 use crate::settings::{OpenZoom, Settings};
+use crate::window_frame::Frame;
 use canvas::TileCache;
 use command::Cmd;
 use crop::{CropFrame, Grip};
@@ -89,6 +91,8 @@ const CROP_MARGIN: f32 = 28.;
 
 /// How long a notice stays in the status bar.
 const NOTICE_STAYS: Duration = Duration::from_secs(7);
+/// How long the window has to rest before its place is written down.
+const WINDOW_RESTS: Duration = Duration::from_secs(1);
 
 /// A picture ready for the screen.
 pub(crate) struct Document {
@@ -288,6 +292,10 @@ pub struct Workbench {
     works: u64,
     /// The work is the opening of a picture.
     opening: bool,
+    /// How far to turn over once it is open: the keys and the wheel went on
+    /// meanwhile.
+    turns: isize,
+    notches: wheel::Notches,
     /// What the work was asked for by, when that was a command or Apply.
     asked: Option<&'static str>,
     waiting: VecDeque<queue::Waiting>,
@@ -406,7 +414,10 @@ pub struct Workbench {
     updates: updates::Updates,
     /// Which groups of file types are Pixelforge's, as Settings last saw it.
     types: [bool; 4],
+    /// Counts the moves of the window, so only the last one is written down.
+    moves: u64,
     _appearance: Subscription,
+    _moved: [Subscription; 2],
 }
 
 impl Workbench {
@@ -422,6 +433,10 @@ impl Workbench {
                 cx.notify();
             }
         });
+        let moved = [
+            cx.observe_window_bounds(window, Self::window_moved),
+            cx.observe_window_display(window, Self::window_moved),
+        ];
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |this, cx| this.may_close(window, cx))
@@ -444,6 +459,8 @@ impl Workbench {
             work: None,
             works: 0,
             opening: false,
+            turns: 0,
+            notches: wheel::Notches::default(),
             asked: None,
             waiting: VecDeque::new(),
             shapes: 0,
@@ -515,7 +532,9 @@ impl Workbench {
             bar: None,
             updates: updates::Updates::default(),
             types: [false; 4],
+            moves: 0,
             _appearance: appearance,
+            _moved: moved,
         }
     }
 
@@ -600,6 +619,10 @@ impl Workbench {
                 }
                 window.set_document_path(Some(&path));
                 this.retitle(window);
+                let turns = std::mem::take(&mut this.turns);
+                if turns != 0 {
+                    this.turn(turns, window, cx);
+                }
             });
         })
         .detach();
@@ -695,6 +718,7 @@ impl Workbench {
         let id = self.works;
         self.work = Some(id);
         self.opening = job.is_none();
+        self.turns = 0;
         self.asked = None;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
@@ -733,6 +757,10 @@ impl Workbench {
 
     /// The picture `step` places away in the folder.
     fn turn(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening {
+            self.turns += step;
+            return;
+        }
         match self.siblings.step(step).cloned() {
             Some(path) => self.open(path, window, cx),
             None if self.document().is_some() => {
@@ -1008,7 +1036,29 @@ impl Workbench {
             self.ask(Then::Close, window, cx);
             return false;
         }
+        self.save_settings();
         true
+    }
+
+    /// The window has another place, size or state: kept for the next start
+    /// once it rests. A slideshow fills the screen only as long as it runs.
+    fn window_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let frame = Frame::of(window, cx).or(self.settings.window);
+        if self.slideshow.is_some() || frame == self.settings.window {
+            return;
+        }
+        self.settings.window = frame;
+        self.moves += 1;
+        let number = self.moves;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor().timer(WINDOW_RESTS).await;
+            let _ = this.update(cx, |this, _| {
+                if this.moves == number {
+                    this.save_settings();
+                }
+            });
+        })
+        .detach();
     }
 
     fn save_settings(&self) {

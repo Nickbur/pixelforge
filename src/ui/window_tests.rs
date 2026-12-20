@@ -9,7 +9,7 @@ use super::dialogs::{Dialog, Then};
 use super::tools::{GROUPS, REPLACE_HUE, ToolId};
 use super::values::Value;
 use super::viewport::Fit;
-use super::{Shown, Workbench, menus, theme};
+use super::{Shown, Workbench, menus, theme, wheel};
 use crate::picture::Kind;
 use crate::settings::{Appearance, OpenZoom, Settings, Wheel};
 use crate::testing::Folder;
@@ -206,6 +206,17 @@ impl Window {
         self.settle();
     }
 
+    /// What the pointer looks like over a place: an arrow when nobody says.
+    pub fn pointer(&mut self, selector: &'static str) -> String {
+        let at = self.place(selector).center();
+        self.hover(at);
+        let state = self.cx.read(gpui_kit::App::debug_state);
+        state["windows"][0]["cursor_style"]
+            .as_str()
+            .unwrap_or("Arrow")
+            .to_string()
+    }
+
     pub fn scroll(&mut self, delta: ScrollDelta) {
         let position = self.place("canvas").center();
         self.cx.simulate_event(ScrollEvent {
@@ -213,6 +224,27 @@ impl Window {
             delta,
             ..Default::default()
         });
+        self.settle();
+    }
+
+    /// Turn the mouse wheel by whole notches, up above zero.
+    pub fn spin(&mut self, notches: f32, modifiers: Modifiers) {
+        let position = self.place("canvas").center();
+        // Windows tells a fast spin in one event, macOS sends one for a notch.
+        let events = if cfg!(windows) {
+            1.
+        } else {
+            notches.abs().ceil()
+        };
+        let lines = notches / events / wheel::in_notches(1.);
+        for _ in 0..events as u32 {
+            self.cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., lines)),
+                modifiers,
+                ..Default::default()
+            });
+        }
         self.settle();
     }
 
@@ -259,6 +291,41 @@ fn an_empty_window_waits_for_a_picture() {
 }
 
 #[test]
+fn the_pointer_is_a_hand_over_what_can_be_pressed() {
+    const HAND: &str = "PointingHand";
+    let mut window = Window::new("hand-empty", Settings::default());
+    assert_eq!(window.pointer("Open..."), HAND);
+    assert_eq!(window.pointer("RotateLeft"), "Arrow", "nothing to turn yet");
+
+    let mut window = Window::with("hand", &[("a.png", 600, 400)]);
+    assert_eq!(window.pointer("canvas"), "Crosshair");
+    assert_eq!(window.pointer("Undo"), "Arrow", "there is nothing to undo");
+    assert_eq!(window.pointer("undo-steps"), "Arrow");
+    assert_eq!(window.pointer("Next"), "Arrow", "the only picture");
+    window.click("RotateLeft");
+    for place in ["Undo", "undo-steps", "Editor", "Info"] {
+        assert_eq!(window.pointer(place), HAND, "{place}");
+    }
+    window.click("undo-steps");
+    assert_eq!(window.pointer("step.0"), HAND);
+    window.keys("escape");
+
+    window.command("e");
+    window.keys("v");
+    for place in ["fold", "wells", "layer.0", "layer.0.eye", "move.what.1"] {
+        assert_eq!(window.pointer(place), HAND, "{place}");
+    }
+    assert_eq!(window.pointer("panel-edge"), "ResizeLeftRight");
+    window.click("wells");
+    assert_eq!(window.pointer("swatch.1"), HAND);
+
+    window.command(",");
+    for place in ["settings-page.1", "settings.theme.1", "Done"] {
+        assert_eq!(window.pointer(place), HAND, "{place}");
+    }
+}
+
+#[test]
 fn keys_and_buttons_turn_the_folder_s_pictures() {
     let mut window = Window::with(
         "folder",
@@ -281,17 +348,81 @@ fn keys_and_buttons_turn_the_folder_s_pictures() {
 }
 
 #[test]
-fn a_picture_wider_than_the_window_moves_before_it_turns() {
+fn the_arrows_turn_a_picture_wider_than_the_window_too() {
     let mut window = Window::with("arrows", &[("wide.png", 5000, 400), ("z.png", 9, 9)]);
     window.command("1");
     assert_eq!(window.read(|this| this.viewport.zoom()), 1.);
     let before = window.read(|this| this.viewport.origin());
-    window.keys("right down up");
+    window.keys("shift-right down up");
     assert_eq!(window.name(), "wide.png");
     assert!(window.read(|this| this.viewport.origin()).0 < before.0);
-    window.command("0");
     window.keys("right");
     assert_eq!(window.name(), "z.png");
+    window.keys("left");
+    assert_eq!(window.name(), "wide.png");
+}
+
+#[test]
+fn the_wheel_turns_the_folder_s_pictures() {
+    let files = ["p1.png", "p2.png", "p3.png", "p4.png", "p5.png"].map(|name| (name, 30, 20));
+    let mut window = Window::with("wheel", &files);
+    let zoom = window.read(|this| this.viewport.zoom());
+    window.spin(-1., Modifiers::none());
+    assert_eq!(window.name(), "p2.png");
+    window.spin(1., Modifiers::none());
+    assert_eq!(window.name(), "p1.png");
+    window.spin(-3., Modifiers::none());
+    assert_eq!(window.name(), "p4.png", "none of a fast spin is lost");
+    window.spin(1., Modifiers::control());
+    assert_eq!(window.name(), "p4.png");
+    assert!(window.read(|this| this.viewport.zoom()) > zoom);
+    window.scroll(ScrollDelta::Lines(point(2., 0.)));
+    assert_eq!(window.name(), "p4.png", "a wheel pushed to the side");
+
+    // With a button of the mouse held the picture stays in the hand.
+    let at = window.place("canvas").center();
+    window
+        .cx
+        .simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    window.spin(-1., Modifiers::none());
+    assert_eq!(window.name(), "p4.png");
+    window
+        .cx
+        .simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    window.run(Cmd::RotateLeft);
+    window.spin(-2., Modifiers::none());
+    assert!(window.read(|this| this.dialog.is_some()), "asked once");
+    assert_eq!(window.name(), "p4.png");
+}
+
+#[test]
+fn a_picture_that_is_none_holds_nobody_up() {
+    let mut window = Window::with("wheel-broken", &[("a.png", 30, 20), ("c.png", 30, 20)]);
+    std::fs::write(window.folder.0.join("b.png"), "no picture").unwrap();
+    let first = window.folder.0.join("a.png");
+    window.open(first);
+    window.spin(-1., Modifiers::none());
+    assert!(window.read(|this| matches!(this.shown, Shown::Failed(_))));
+    window.spin(1., Modifiers::control());
+    window.spin(-1., Modifiers::none());
+    assert_eq!(window.name(), "c.png");
+    window.keys("left left");
+    assert_eq!(window.name(), "a.png");
+}
+
+#[test]
+fn the_wheel_and_the_arrows_stay_with_two_compared_pictures() {
+    let files = [("a.png", 4000, 3000), ("b.png", 4000, 3000)];
+    let mut window = Window::with("wheel-compare", &files);
+    let other = window.folder.0.join("b.png");
+    window.update(|this, window, cx| this.start_compare(other, window, cx));
+    window.command("1");
+    let before = window.read(|this| this.viewport.origin());
+    window.keys("right");
+    assert!(window.read(|this| this.viewport.origin()).0 < before.0);
+    window.spin(1., Modifiers::none());
+    assert!(window.read(|this| this.viewport.zoom()) > 1.);
+    assert!(window.read(|this| this.compare.is_some()));
 }
 
 #[test]
@@ -1778,7 +1909,7 @@ fn a_watermark_waits_for_its_settings() {
 fn the_wheel_the_pinch_and_the_drag_move_the_view() {
     let mut window = Window::with("zoom", &[("a.png", 4000, 3000), ("b.png", 9, 9)]);
     let fitted = window.read(|this| this.viewport.zoom());
-    window.scroll(ScrollDelta::Lines(point(0., 2.)));
+    window.spin(2. * wheel::in_notches(1.), Modifiers::control());
     let zoomed = window.read(|this| this.viewport.zoom());
     assert!((zoomed / fitted - 1.44).abs() < 1e-6);
     let before = window.read(|this| this.viewport.origin());
@@ -1808,9 +1939,11 @@ fn the_wheel_the_pinch_and_the_drag_move_the_view() {
     window.run(Cmd::ZoomWidth);
     assert_eq!(window.read(|this| this.viewport.fit()), Fit::Width);
     window.run(Cmd::ZoomHeight);
-    window.update(|this, _, _| this.settings.wheel = Wheel::Pictures);
-    window.scroll(ScrollDelta::Lines(point(0., -1.)));
-    assert_eq!(window.name(), "b.png");
+    window.update(|this, _, _| this.settings.mouse_wheel = Wheel::Zoom);
+    let before = window.read(|this| this.viewport.zoom());
+    window.spin(-1., Modifiers::none());
+    assert!(window.read(|this| this.viewport.zoom()) < before);
+    assert_eq!(window.name(), "a.png");
 }
 
 #[test]
@@ -1899,12 +2032,13 @@ fn settings_work_at_once_and_are_saved() {
         saved,
         Settings {
             appearance: Appearance::Light,
-            wheel: Wheel::Pictures,
+            mouse_wheel: Wheel::Zoom,
             open_zoom: OpenZoom::Actual,
             pixel_grid: false,
             slideshow_seconds: 60.,
             slideshow_repeat: false,
             slideshow_shuffle: true,
+            window: window.read(|this| this.settings.window),
             ..Settings::default()
         }
     );
@@ -1915,6 +2049,31 @@ fn settings_work_at_once_and_are_saved() {
     window.run(Cmd::ZoomIn);
     window.open(path);
     assert_eq!(window.read(|this| this.viewport.zoom()), 1.5);
+}
+
+/// The window opens again as it was closed, and a slideshow is no state to
+/// come back to.
+#[test]
+fn the_window_keeps_its_place_for_the_next_start() {
+    let mut window = Window::with("place", &[("a.png", 40, 30), ("b.png", 40, 30)]);
+    let kept = |window: &mut Window| {
+        let saved = Settings::load(&window.folder.0.join("settings.json"));
+        saved.window.map(|frame| (frame.width, frame.height))
+    };
+    window.cx.simulate_resize(size(px(1111.), px(777.)));
+    window.settle();
+    assert_ne!(kept(&mut window), Some((1111., 777.)), "not while it moves");
+    window
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    window.settle();
+    assert_eq!(kept(&mut window), Some((1111., 777.)));
+    window.run(Cmd::Slideshow);
+    window.cx.simulate_resize(size(px(1920.), px(1080.)));
+    window.settle();
+    assert!(window.update(|this, window, cx| this.may_close(window, cx)));
+    assert_eq!(kept(&mut window), Some((1111., 777.)), "as before the show");
 }
 
 #[test]

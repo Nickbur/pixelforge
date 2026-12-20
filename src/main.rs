@@ -16,6 +16,7 @@ mod settings;
 mod testing;
 mod ui;
 mod update;
+mod window_frame;
 
 use anyhow::Result;
 use gpui_kit::*;
@@ -25,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::{Workbench, menus, theme};
+use window_frame::Opening;
 
 /// How often the window looks for a picture handed over by a second launch.
 const LOOK: Duration = Duration::from_millis(200);
@@ -107,8 +109,10 @@ fn main() -> Result<()> {
         theme::apply(cx, settings.appearance);
         ui::watch_devices();
 
+        let opening = Opening::new(settings.window, size(px(1280.), px(930.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(930.)), cx)),
+            window_bounds: Some(opening.bounds),
+            display_id: opening.display,
             window_min_size: Some(size(px(560.), px(420.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(config::PRODUCT_NAME.into()),

@@ -1232,10 +1232,18 @@ impl Workbench {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let zooms = event.modifiers.secondary(cx) || event.modifiers.control;
+        // Turning over would end a comparison.
+        let turns = self.settings.mouse_wheel == Wheel::Pictures && self.compare.is_none();
+        if let ScrollDelta::Lines(lines) = event.delta
+            && turns
+            && !zooms
+        {
+            return self.turn_by_wheel(lines.y, window, cx);
+        }
         if self.document().is_none() {
             return;
         }
-        let zooms = event.modifiers.secondary(cx) || event.modifiers.control;
         let at = self.in_view(event.position);
         match event.delta {
             ScrollDelta::Pixels(delta) if !zooms => {
@@ -1249,18 +1257,30 @@ impl Workbench {
                 let notches = f64::from(f32::from(delta.y)) / 40.;
                 self.viewport.zoom_by(WHEEL_STEP.powf(notches), at);
             }
-            ScrollDelta::Lines(lines) if zooms || self.settings.wheel == Wheel::Zoom => {
+            ScrollDelta::Lines(lines) => {
                 // A fast spin arrives as many lines at once.
                 let notches = f64::from(lines.y).clamp(-3., 3.);
                 self.viewport.zoom_by(WHEEL_STEP.powf(notches), at);
             }
-            ScrollDelta::Lines(lines) => {
-                if lines.y != 0. {
-                    self.turn(if lines.y > 0. { -1 } else { 1 }, window, cx);
-                }
-            }
         }
         cx.notify();
+    }
+
+    /// To the picture before or after, also from one that couldn't be opened.
+    fn turn_by_wheel(&mut self, lines: f32, window: &mut Window, cx: &mut Context<Self>) {
+        // A picture doesn't go while the mouse does something with it.
+        if self.drag.is_some() {
+            return;
+        }
+        let notches = self.notches.turn(lines);
+        let cmd = if notches > 0 {
+            Cmd::Previous
+        } else {
+            Cmd::Next
+        };
+        for _ in 0..notches.abs() {
+            self.run(cmd, window, cx);
+        }
     }
 
     fn cursor(&self) -> CursorStyle {
