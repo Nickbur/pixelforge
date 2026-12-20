@@ -42,6 +42,7 @@ pub mod tools;
 mod updates;
 mod values;
 mod viewport;
+mod wheel;
 #[cfg(test)]
 mod window_tests;
 
@@ -291,6 +292,10 @@ pub struct Workbench {
     works: u64,
     /// The work is the opening of a picture.
     opening: bool,
+    /// How far to turn over once it is open: the keys and the wheel went on
+    /// meanwhile.
+    turns: isize,
+    notches: wheel::Notches,
     /// What the work was asked for by, when that was a command or Apply.
     asked: Option<&'static str>,
     waiting: VecDeque<queue::Waiting>,
@@ -454,6 +459,8 @@ impl Workbench {
             work: None,
             works: 0,
             opening: false,
+            turns: 0,
+            notches: wheel::Notches::default(),
             asked: None,
             waiting: VecDeque::new(),
             shapes: 0,
@@ -612,6 +619,10 @@ impl Workbench {
                 }
                 window.set_document_path(Some(&path));
                 this.retitle(window);
+                let turns = std::mem::take(&mut this.turns);
+                if turns != 0 {
+                    this.turn(turns, window, cx);
+                }
             });
         })
         .detach();
@@ -707,6 +718,7 @@ impl Workbench {
         let id = self.works;
         self.work = Some(id);
         self.opening = job.is_none();
+        self.turns = 0;
         self.asked = None;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
@@ -745,6 +757,10 @@ impl Workbench {
 
     /// The picture `step` places away in the folder.
     fn turn(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening {
+            self.turns += step;
+            return;
+        }
         match self.siblings.step(step).cloned() {
             Some(path) => self.open(path, window, cx),
             None if self.document().is_some() => {

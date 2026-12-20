@@ -176,6 +176,7 @@ impl Workbench {
                 .when(active, |row| {
                     row.bg(hsla(p.selected)).text_color(hsla(p.accent))
                 })
+                .cursor_pointer()
                 .when(!active, |row| row.hover(|style| style.bg(hsla(p.hover))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dialog = Some(Dialog::Settings(index));

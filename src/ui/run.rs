@@ -269,8 +269,9 @@ impl Workbench {
     }
 
     /// With the Move tool an arrow nudges by a pixel, with Shift by ten (spec
-    /// PT-10). Otherwise it moves a picture wider than the window, and Left and
-    /// Right turn to the next one when it isn't.
+    /// PT-10). Otherwise Left and Right turn to the picture before and after
+    /// (spec PF30). With Shift, and over two compared ones, they move a picture
+    /// wider than the window, as Up and Down do with a higher one.
     fn arrow(&mut self, dx: f64, dy: f64, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         let far = matches!(
             cmd,
@@ -286,7 +287,7 @@ impl Workbench {
                 self.lift_content(window, cx);
                 self.move_lifted(by);
             }
-        } else if dx == 0. || self.viewport.overflows().0 {
+        } else if dx == 0. || ((far || self.compare.is_some()) && self.viewport.overflows().0) {
             let length = ARROW * f64::from(self.scale) * if far { 5. } else { 1. };
             self.viewport.pan(-dx * length, -dy * length);
         } else {
@@ -776,7 +777,11 @@ impl Workbench {
                     .iter()
                     .position(|z| *z == self.settings.open_zoom),
             ),
-            "settings.wheel" => Value::Index(usize::from(self.settings.wheel == Wheel::Pictures)),
+            "settings.wheel" => place(
+                Wheel::ALL
+                    .iter()
+                    .position(|w| *w == self.settings.mouse_wheel),
+            ),
             "settings.pixels" => Value::On(self.settings.pixel_grid),
             "settings.seconds" => Value::Number(self.settings.slideshow_seconds),
             "settings.repeat" => Value::On(self.settings.slideshow_repeat),
@@ -820,9 +825,7 @@ impl Workbench {
                 theme::apply(cx, self.settings.appearance);
             }
             ("settings.open", Value::Index(i)) => self.settings.open_zoom = OpenZoom::ALL[i],
-            ("settings.wheel", Value::Index(i)) => {
-                self.settings.wheel = [Wheel::Zoom, Wheel::Pictures][i];
-            }
+            ("settings.wheel", Value::Index(i)) => self.settings.mouse_wheel = Wheel::ALL[i],
             ("settings.pixels", Value::On(on)) => self.settings.pixel_grid = on,
             ("settings.seconds", Value::Number(n)) => self.settings.slideshow_seconds = n,
             ("settings.repeat", Value::On(on)) => self.settings.slideshow_repeat = on,

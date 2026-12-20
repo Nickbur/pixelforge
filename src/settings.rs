@@ -28,14 +28,19 @@ impl Appearance {
     }
 }
 
-/// What the mouse wheel does over the picture. A trackpad always moves the
-/// picture with two fingers and zooms with a pinch.
+/// What the mouse wheel does over the picture; with Ctrl it always zooms. The
+/// trackpad of a Mac moves the picture with two fingers and zooms with a pinch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wheel {
+    /// To the previous and the next one.
     #[default]
-    Zoom,
     Pictures,
+    Zoom,
+}
+
+impl Wheel {
+    pub const ALL: [Wheel; 2] = [Wheel::Pictures, Wheel::Zoom];
 }
 
 /// The zoom a newly opened picture gets.
@@ -58,7 +63,7 @@ impl OpenZoom {
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
-    pub wheel: Wheel,
+    pub mouse_wheel: Wheel,
     pub open_zoom: OpenZoom,
     /// Lines between pixels from 800% up (spec PT-10).
     pub pixel_grid: bool,
@@ -103,7 +108,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             appearance: Appearance::default(),
-            wheel: Wheel::default(),
+            mouse_wheel: Wheel::default(),
             open_zoom: OpenZoom::default(),
             pixel_grid: true,
             slideshow_seconds: 4.,
@@ -168,7 +173,7 @@ mod tests {
         let path = folder.0.join("settings.json");
         let settings = Settings {
             appearance: Appearance::Light,
-            wheel: Wheel::Pictures,
+            mouse_wheel: Wheel::Zoom,
             slideshow_seconds: 7.5,
             window: Some(Frame {
                 x: -1720.5,

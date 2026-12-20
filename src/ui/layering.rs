@@ -840,6 +840,7 @@ impl Workbench {
             .items_center()
             .gap(px(8.))
             .when(chosen, |row| row.bg(hsla(p.selected)))
+            .cursor_pointer()
             .when(!chosen, |row| row.hover(|style| style.bg(hsla(p.hover))))
             .on_mouse_down(
                 MouseButton::Left,
