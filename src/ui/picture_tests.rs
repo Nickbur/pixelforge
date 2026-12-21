@@ -15,8 +15,8 @@ use crate::engine::mask::Mask;
 use crate::scenario;
 use crate::settings::{Appearance, Settings};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, Window, base::Root, px,
-    size,
+    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Window, base::Root, point, px, size,
 };
 use image::RgbaImage;
 use std::collections::HashSet;
@@ -325,6 +325,55 @@ const DEEDS: [(&str, Deed); 12] = [
         this.open_dialog(Dialog::Settings(4), window, cx);
     }),
 ];
+
+#[test]
+fn the_name_of_the_arrow_never_lies_over_its_list() {
+    let mut stage = Stage::open("steps", Appearance::Light, false);
+    let (window, workbench) = (stage.window, stage.workbench.clone());
+    // The arrow next to Undo, by the widths of the toolbar's buttons.
+    let arrow = point(px(165.), px(20.));
+    let rest = |stage: &mut Stage, click: bool| {
+        stage
+            .app
+            .update_window(window, |_, window, cx| {
+                let mut send = |event| {
+                    window.dispatch_event(event, cx);
+                };
+                let to = |position| {
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    })
+                };
+                send(to(point(px(600.), px(400.))));
+                send(to(arrow));
+                if click {
+                    send(PlatformInput::MouseDown(MouseDownEvent {
+                        position: arrow,
+                        click_count: 1,
+                        ..Default::default()
+                    }));
+                    send(PlatformInput::MouseUp(MouseUpEvent {
+                        position: arrow,
+                        click_count: 1,
+                        ..Default::default()
+                    }));
+                    // No hand is still, and the list is not drawn yet.
+                    send(to(point(arrow.x + px(1.), arrow.y)));
+                }
+            })
+            .unwrap();
+        let at_once = stage.shot();
+        stage.app.advance_clock(Duration::from_secs(2));
+        (at_once, stage.shot())
+    };
+    let (before, after) = rest(&mut stage, false);
+    assert_ne!(before, after, "resting on the arrow tells its name");
+    let (before, after) = rest(&mut stage, true);
+    assert!(workbench.read_with(&stage.app, |this, _| this.steps.is_some()));
+    save(&after, "steps-resting");
+    assert_eq!(before, after);
+}
 
 #[test]
 fn each_tool_shows_what_it_does() {

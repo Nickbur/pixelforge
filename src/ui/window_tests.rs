@@ -452,6 +452,9 @@ fn the_lists_of_steps_go_back_and_forth_in_one_go() {
     let mut window = Window::with("steps", &[("a.png", 30, 20)]);
     window.click("undo-steps");
     assert!(!window.is_drawn("steps"), "there is nothing to undo yet");
+    let why = |window: &mut Window, cmd: Cmd| window.read(|this| this.why_dim(cmd));
+    assert_eq!(why(&mut window, Cmd::Undo), Some("Nothing to undo yet"));
+    assert_eq!(why(&mut window, Cmd::Redo), Some("Nothing to redo"));
     window.click("RotateLeft");
     window.click("FlipHorizontal");
     for _ in 0..28 {
@@ -729,6 +732,30 @@ fn unsaved_changes_are_asked_about() {
     window.click("Don't save");
     assert_eq!(window.name(), "b.png");
     assert!(window.cx.simulate_close());
+}
+
+#[test]
+fn a_quit_from_the_system_is_asked_about_until_it_is_answered() {
+    let mut window = Window::with("quit", &[("a.png", 30, 20)]);
+    let may_quit =
+        |window: &mut Window| window.update(|this, window, cx| this.may_close(window, cx));
+    assert!(may_quit(&mut window), "nothing would be lost");
+    window.click("FlipHorizontal");
+    for _ in 0..2 {
+        assert!(!may_quit(&mut window));
+        assert_eq!(
+            window.read(|this| this.dialog.clone()),
+            Some(Dialog::Unsaved(Then::Close))
+        );
+        window.keys("escape");
+    }
+    assert!(!may_quit(&mut window));
+    window.click("Don't save");
+    assert!(window.read(Workbench::is_changed));
+    assert!(
+        may_quit(&mut window),
+        "the system asks once more on the way out"
+    );
 }
 
 #[test]
@@ -1492,13 +1519,48 @@ fn shapes_are_drawn_from_corner_to_corner() {
 }
 
 #[test]
+fn text_is_typed_where_the_picture_was_clicked() {
+    let mut window = Window::with("text-click", &[("a.png", 900, 600)]);
+    window.keys("t t");
+    assert!(!window.is_drawn("text.words"), "the sub-panel is closed");
+    let at = window.inside("canvas", 0.4, 0.4);
+    let click = |window: &mut Window, at: Point<Pixels>| {
+        window.cx.simulate_click(at, Modifiers::none());
+        window.settle();
+    };
+    click(&mut window, at);
+    assert!(window.notice().starts_with("Type the text"));
+    assert!(window.is_drawn("text.words"));
+    let edges =
+        |window: &mut Window| window.read(|this| this.lifted.as_ref().map(|l| l.floating.edges()));
+    assert_eq!(edges(&mut window), None);
+
+    // The keys go to the text at once, those of the tools too.
+    window.cx.simulate_input("vb");
+    window.settle();
+    let first = edges(&mut window).expect("the words are on the picture");
+    assert_eq!(window.read(|this| this.tool), ToolId::Text);
+    window.keys("backspace backspace");
+    assert_eq!(edges(&mut window), None, "nothing is left of it");
+    window.cx.simulate_input("vb");
+    window.settle();
+    assert_eq!(edges(&mut window), Some(first), "in the same place");
+    window.keys("enter");
+    assert_eq!(labels(&mut window), ["Text"]);
+
+    // Another tool lets go of the place.
+    window.type_into("text.words", " ");
+    click(&mut window, at);
+    assert!(window.read(|this| this.text_at.is_some()));
+    window.click("Tool(Brush)");
+    assert!(window.read(|this| this.text_at.is_none()));
+}
+
+#[test]
 fn text_can_be_changed_until_it_is_fixed() {
     let mut window = Window::with("text", &[("a.png", 900, 600)]);
     window.keys("t");
     let at = window.inside("canvas", 0.4, 0.4);
-    window.cx.simulate_click(at, Modifiers::none());
-    window.settle();
-    assert!(window.notice().starts_with("Type the text first"));
     window.type_into("text.words", "Kyiv");
     window.cx.simulate_click(at, Modifiers::none());
     window.settle();
@@ -1604,7 +1666,9 @@ fn pixels_go_through_the_clipboard() {
 #[test]
 fn the_quick_mask_is_painted_like_a_picture() {
     let mut window = Window::with("quick-mask", &[("a.png", 900, 600)]);
+    assert!(!window.read(|this| this.is_on(Cmd::QuickMask)));
     window.run(Cmd::QuickMask);
+    assert!(window.read(|this| this.is_on(Cmd::QuickMask)));
     assert!(window.notice().starts_with("Paint with the brush"));
     window.keys("b");
     let at = window.inside("canvas", 0.5, 0.5);
@@ -1934,6 +1998,29 @@ fn the_wheel_the_pinch_and_the_drag_move_the_view() {
     window.double_click(a);
     assert_eq!(window.read(|this| this.viewport.fit()), Fit::Whole);
     assert!(window.is_drawn("zoom"), "the zoom stands as a number too");
+
+    // The number was drawn before the canvas had its new size, so the window
+    // is drawn once more.
+    window.run(Cmd::ZoomFit);
+    let told = std::rc::Rc::new(std::cell::Cell::new(0.));
+    let (last, workbench) = (told.clone(), window.workbench.clone());
+    let _watching = window.cx.update(|_, cx| {
+        cx.observe(&workbench, move |workbench, cx| {
+            last.set(workbench.read(cx).viewport.zoom());
+        })
+    });
+    let whole = window.read(|this| this.viewport.zoom());
+    window
+        .workbench
+        .update_in(&mut window.cx, |this, window, cx| {
+            this.run(Cmd::Info, window, cx);
+        });
+    window.cx.run_until_parked();
+    assert!(
+        window.read(|this| this.viewport.zoom()) < whole,
+        "less room"
+    );
+    assert_eq!(told.get(), window.read(|this| this.viewport.zoom()));
     window.click("ZoomIn");
     window.click("ZoomOut");
     window.run(Cmd::ZoomWidth);

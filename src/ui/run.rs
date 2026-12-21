@@ -99,7 +99,7 @@ impl Workbench {
             }
             Cmd::Close => {
                 if self.may_close(window, cx) {
-                    cx.quit();
+                    self.leave(cx);
                 }
             }
             // Taking back a move not settled yet is putting it back.
@@ -378,6 +378,7 @@ impl Workbench {
             self.outline = None;
             self.quad = None;
             self.horizon = false;
+            self.text_at = None;
         }
         // The frame drawn in the viewer goes on as the tool's.
         let drawn = self.crop.filter(|_| !self.editor && tool == ToolId::Crop);
@@ -666,7 +667,7 @@ impl Workbench {
         self.close_dialog(window, cx);
         match then {
             Then::Open(path) => self.load(path, window, cx),
-            Then::Close => cx.quit(),
+            Then::Close => self.leave(cx),
         }
     }
 

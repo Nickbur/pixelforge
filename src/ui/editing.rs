@@ -109,7 +109,7 @@ impl Workbench {
         make: impl Fn(&RgbaImage, &Job) -> Result<RgbaImage, Cancelled> + Send + 'static,
         done: impl FnOnce(&mut Self) + 'static,
     ) {
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let Some(document) = self.document() else {
@@ -291,6 +291,7 @@ impl Workbench {
                 self.shapes += 1;
                 self.viewport.set_picture(width, height);
                 self.outline = None;
+                self.text_at = None;
                 self.pointer = None;
                 self.prepare_crop();
             }

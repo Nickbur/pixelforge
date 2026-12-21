@@ -311,11 +311,21 @@ impl Workbench {
         if tool.id == super::tools::ToolId::Move {
             self.show_move_values();
         }
+        let p = palette(cx);
         let (frame, mut body) = self.sub_panel(tool.label, cx);
+        if tool.id.changes_layer()
+            && let Some(why) = self.thin_layer()
+        {
+            body = body.child(
+                div()
+                    .debug_selector(|| "thin-layer".to_string())
+                    .text_size(px(11.))
+                    .child(why),
+            );
+        }
         for section in tool.sections {
             body = body.child(self.section(section, window, cx));
         }
-        let p = palette(cx);
         frame
             .child(
                 div()

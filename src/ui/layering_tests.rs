@@ -187,6 +187,35 @@ fn the_buttons_of_the_panel_arrange_the_layers() {
 }
 
 #[test]
+fn an_almost_empty_layer_says_why_nothing_seems_to_happen() {
+    let mut window = with_square("layers-thin");
+    let warning = "Only the layer \"Square\" changes, and it is almost empty";
+    window.run(Cmd::Tool(ToolId::Light));
+    assert!(window.is_drawn("thin-layer"), "before anything is tried");
+    window.update(|this, window, cx| {
+        this.set_value("light.brightness", Value::Number(40.), window, cx);
+    });
+    window.click("Apply");
+    assert!(window.notice().starts_with(warning));
+    assert_eq!(labels(&mut window), ["New layer", "Light and color"]);
+    window.run(Cmd::RemoveObject);
+    assert!(window.notice().starts_with("Select the object first"));
+    window.run(Cmd::Tool(ToolId::Brush));
+    assert!(!window.is_drawn("thin-layer"), "a brush fills any layer");
+
+    // One color has nothing to correct: the layer is the reason all the same.
+    window.click("AutoColour");
+    assert!(window.notice().starts_with(warning));
+
+    window.click("layer.0");
+    window.run(Cmd::Tool(ToolId::Levels));
+    assert!(!window.is_drawn("thin-layer"));
+    window.update(|this, _, _| this.notice = None);
+    window.run(Cmd::AutoContrast);
+    assert!(!window.notice().starts_with("Only the layer"));
+}
+
+#[test]
 fn a_row_is_chosen_hidden_renamed_and_dragged() {
     let mut window = with_square("layers-rows");
     assert_eq!(pixel(&mut window, 150, 150), RED);

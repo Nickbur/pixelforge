@@ -219,7 +219,7 @@ impl Workbench {
         else {
             return;
         };
-        if self.work.is_some() {
+        if self.is_busy(cx) {
             return;
         }
         // The other end of a pen erases whatever tool is in the hand.
@@ -604,8 +604,8 @@ impl Workbench {
         }
     }
 
-    /// Put the typed words on the picture, not fixed yet. A click on text of a
-    /// layer takes that up again.
+    /// Put the typed words on the picture, not fixed yet. Without any, the ones
+    /// typed next appear there. A click on text of a layer takes that up again.
     pub(super) fn place_text(
         &mut self,
         at: (f64, f64),
@@ -617,27 +617,19 @@ impl Workbench {
             return;
         }
         self.settle_lifted(window, cx);
-        if self.work.is_some() || self.take_up_text(at, window, cx) {
+        if self.is_busy(cx) || self.take_up_text(at, window, cx) {
             return;
         }
-        let Some(layered) = self.document().map(super::Document::takes_layers) else {
-            return;
-        };
-        let text = self.text(cx);
-        match text.draw(at) {
-            Some((corner, pixels)) => {
-                let corner = (corner.0 as f64, corner.1 as f64);
-                self.lifted = Some(Lifted {
-                    floating: Floating::at_corner(pixels, corner),
-                    seat: if layered { Seat::Above } else { Seat::With },
-                    label: "Text",
-                    hole: None,
-                    from: None,
-                    text: Some(Words { text, at }),
-                });
-                cx.notify();
-            }
-            None => self.say("Type the text first, then click the picture", cx),
+        self.text_at = Some(at);
+        self.refresh_text(cx);
+        if self.lifted.is_none() {
+            self.panel_open = true;
+            self.info = false;
+            let field = self.field("text.words", "", window, cx);
+            field.update(cx, |field, cx| field.focus(window, cx));
+            // The press would give the keys back to the picture.
+            window.prevent_default();
+            self.say("Type the text: it appears where you clicked", cx);
         }
     }
 
@@ -713,17 +705,41 @@ impl Workbench {
         self.refresh_hex(window, cx);
     }
 
-    /// The words or their look changed: draw the text not fixed yet again.
+    /// The words or their look changed: draw the text not fixed yet again, or
+    /// for the first time where the picture was clicked.
     pub(super) fn refresh_text(&mut self, cx: &mut Context<Self>) {
         let place = |lifted: &Lifted| lifted.text.as_ref().map(|words| words.at);
-        let Some(at) = self.lifted.as_ref().and_then(place) else {
+        let clicked = self
+            .text_at
+            .filter(|_| self.lifted.is_none() && self.tool == ToolId::Text && self.work.is_none());
+        let Some(at) = self.lifted.as_ref().and_then(place).or(clicked) else {
+            return;
+        };
+        let Some(layered) = self.document().map(super::Document::takes_layers) else {
             return;
         };
         let text = self.text(cx);
-        let drawn = text.draw(at);
-        if let (Some(lifted), Some((corner, pixels))) = (&mut self.lifted, drawn) {
-            lifted.floating = Floating::at_corner(pixels, (corner.0 as f64, corner.1 as f64));
-            lifted.text = Some(Words { text, at });
+        match (text.draw(at), &mut self.lifted) {
+            (Some((corner, pixels)), lifted) => {
+                let floating = Floating::at_corner(pixels, (corner.0 as f64, corner.1 as f64));
+                let lifted = lifted.get_or_insert_with(|| Lifted {
+                    floating: floating.clone(),
+                    seat: if layered { Seat::Above } else { Seat::With },
+                    label: "Text",
+                    hole: None,
+                    from: None,
+                    text: None,
+                });
+                lifted.floating = floating;
+                lifted.text = Some(Words { text, at });
+                self.text_at = None;
+            }
+            // All of a new text was deleted: what is typed next goes there.
+            (None, Some(lifted)) if lifted.from.is_none() => {
+                self.lifted = None;
+                self.text_at = Some(at);
+            }
+            (None, _) => {}
         }
         cx.notify();
     }
@@ -732,7 +748,7 @@ impl Workbench {
 
     /// Take the selected pixels off the active layer, or all it has.
     pub(super) fn lift_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lifted.is_some() || self.work.is_some() || !self.may_touch(cx) {
+        if self.lifted.is_some() || self.is_busy(cx) || !self.may_touch(cx) {
             return;
         }
         let Some(document) = self.document_mut() else {

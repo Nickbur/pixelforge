@@ -7,6 +7,7 @@ mod engine;
 mod instance;
 mod logging;
 mod picture;
+mod quit;
 #[cfg(debug_assertions)]
 mod scenario;
 #[cfg(all(windows, test))]
@@ -22,7 +23,9 @@ use anyhow::Result;
 use gpui_kit::*;
 use instance::Wish;
 use settings::Settings;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ui::{Workbench, menus, theme};
@@ -132,6 +135,29 @@ fn main() -> Result<()> {
                     return;
                 }
             };
+            let may_quit = {
+                let gone = Rc::new(Cell::new(false));
+                let closed = gone.clone();
+                cx.update(|cx| cx.on_window_closed(move |_, _| closed.set(true)).detach());
+                let (cx, workbench) = (cx.clone(), workbench.clone());
+                move || {
+                    let may = window.update(&mut cx.clone(), |_, window, cx| {
+                        let may =
+                            workbench.update(cx, |workbench, cx| workbench.may_close(window, cx));
+                        // The question is in the window, which may be behind
+                        // others or in the Dock.
+                        if !may {
+                            cx.activate(true);
+                            window.activate_window();
+                        }
+                        may
+                    });
+                    // A window that is gone has nothing to ask. One with a menu
+                    // of the system open is out of reach until that closes.
+                    may.ok().or(gone.get().then_some(true))
+                }
+            };
+            let _ = window.update(cx, |_, window, _| quit::watch(window, may_quit));
             let show = |path: PathBuf, cx: &mut AsyncApp| {
                 window.update(cx, |_, window, cx| {
                     window.activate_window();
@@ -155,7 +181,8 @@ fn main() -> Result<()> {
                 }
             }
             loop {
-                if let Some(cmd) = ui::media::take() {
+                let quit = quit::take().then_some(ui::command::Cmd::Close);
+                if let Some(cmd) = quit.or_else(ui::media::take) {
                     let _ = window.update(cx, |_, window, cx| {
                         workbench.update(cx, |workbench, cx| workbench.run(cmd, window, cx));
                     });

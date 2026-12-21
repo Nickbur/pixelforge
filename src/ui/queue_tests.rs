@@ -190,6 +190,64 @@ fn what_cannot_wait_says_so() {
 }
 
 #[test]
+fn undo_waits_for_the_work_and_says_so() {
+    let mut window = Window::with("queue-undo", &[("a.png", 60, 40)]);
+    window.click("FlipVertical");
+    window.update(|this, window, cx| {
+        this.run(Cmd::RotateLeft, window, cx);
+        assert!(this.usable(Cmd::Undo), "work this short does not show");
+        for cmd in [Cmd::Undo, Cmd::Redo] {
+            this.notice = None;
+            this.run(cmd, window, cx);
+            assert_eq!(this.notice.as_deref(), Some(BUSY));
+        }
+        this.notice = None;
+        this.open_steps(true, window, cx);
+        assert_eq!(this.notice.as_deref(), Some(BUSY));
+        this.task = Some(Task {
+            label: "Rotate left".to_string(),
+            done: None,
+            job: None,
+        });
+        for cmd in [Cmd::Undo, Cmd::Redo] {
+            assert!(!this.usable(cmd));
+            assert_eq!(this.why_dim(cmd), Some(BUSY));
+        }
+    });
+    assert_eq!(labels(&mut window), ["Flip vertically", "Rotate left"]);
+    window.click("undo-steps");
+    assert!(window.is_drawn("step.1"), "done: the list opens again");
+}
+
+#[test]
+fn a_click_on_the_picture_during_work_is_answered() {
+    let mut window = Window::with("queue-clicks", &[("a.png", 60, 40)]);
+    window.update(|this, window, cx| {
+        this.run(Cmd::FlipVertical, window, cx);
+        type Act = fn(&mut Workbench, &mut Platform, &mut Context<Workbench>);
+        let acts: [(ToolId, Act); 3] = [
+            (ToolId::Brush, |this, window, cx| {
+                this.begin_stroke((20., 20.), window, cx);
+            }),
+            (ToolId::Text, |this, window, cx| {
+                this.place_text((20., 20.), window, cx);
+            }),
+            (ToolId::Move, |this, window, cx| {
+                this.lift_content(window, cx);
+            }),
+        ];
+        for (tool, act) in acts {
+            this.run(Cmd::Tool(tool), window, cx);
+            this.notice = None;
+            act(this, window, cx);
+            assert_eq!(this.notice.as_deref(), Some(BUSY), "{tool:?}");
+        }
+        assert!(this.lifted.is_none() && this.text_at.is_none());
+    });
+    assert_eq!(labels(&mut window), ["Flip vertically"]);
+}
+
+#[test]
 fn work_comes_back_to_the_page_it_was_asked_for() {
     let mut window = Window::with("queue-pages", &[("a.png", 60, 40)]);
     window.update(|this, window, cx| {

@@ -7,7 +7,6 @@
 
 use super::command::Cmd;
 use super::crop::CropFrame;
-use super::queue::BUSY;
 use super::theme::{hsla, palette};
 use super::viewport::Viewport;
 use super::{Document, Outline, Workbench};
@@ -85,9 +84,10 @@ impl Workbench {
 
     /// The commands Undo and Redo.
     pub(super) fn undo_or_redo(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.work.is_none()
-            && let Some(touched) = self.step(undo)
-        {
+        if self.is_busy(cx) {
+            return;
+        }
+        if let Some(touched) = self.step(undo) {
             self.picture_changed(touched, window, cx);
         }
     }
@@ -95,8 +95,7 @@ impl Workbench {
     // Along the history
 
     pub(super) fn open_steps(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.work.is_some() {
-            self.say(BUSY, cx);
+        if self.is_busy(cx) {
             return;
         }
         // What is lifted becomes a step, and stands in the list.
@@ -227,12 +226,13 @@ impl Workbench {
     /// The arrow, with its list under it when that is open.
     pub(super) fn steps_button(&self, undo: bool, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let (name, hint) = if undo {
-            ("undo-steps", "Undo history")
+        let (name, cmd, hint) = if undo {
+            ("undo-steps", Cmd::Undo, "Undo history")
         } else {
-            ("redo-steps", "Redo history")
+            ("redo-steps", Cmd::Redo, "Redo history")
         };
-        let usable = self.usable(if undo { Cmd::Undo } else { Cmd::Redo });
+        let usable = self.usable(cmd);
+        let hint = self.why_dim(cmd).unwrap_or(hint);
         let open = self.steps.as_ref().filter(|steps| steps.undo == undo);
         div()
             .relative()
@@ -256,7 +256,10 @@ impl Workbench {
                                 this.open_steps(undo, window, cx);
                             }))
                     })
-                    .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    // It would lie over the first row of the list.
+                    .when(open.is_none(), |arrow| {
+                        arrow.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    })
                     .child(
                         svg()
                             .path(icon("chevron-down"))

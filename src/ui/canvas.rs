@@ -354,10 +354,16 @@ impl Workbench {
         }
         self.canvas = view;
         self.scale = window.scale_factor();
+        let zoom = self.viewport.zoom();
         self.viewport.set_view(
             f64::from(f32::from(view.size.width) * self.scale),
             f64::from(f32::from(view.size.height) * self.scale),
         );
+        // The toolbar and the status bar of this frame have the zoom from
+        // before already.
+        if self.viewport.zoom() != zoom {
+            cx.defer_in(window, |_, _, cx| cx.notify());
+        }
         self.refresh_preview(window, cx);
         // A turned or framed picture is larger than the one under it.
         let room = match self.preview.edges() {

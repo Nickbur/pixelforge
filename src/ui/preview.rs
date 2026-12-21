@@ -523,7 +523,11 @@ impl Workbench {
         };
         let tables = auto(document.stack().pixels(), how);
         if tables == Tables::same() {
-            self.say(format!("{label}: nothing to correct"), cx);
+            let why = self.thin_layer();
+            self.say(
+                why.unwrap_or_else(|| format!("{label}: nothing to correct")),
+                cx,
+            );
             return;
         }
         self.make(label, Recipe::Tables(Box::new(tables)), |_| {}, window, cx);

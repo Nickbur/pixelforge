@@ -25,6 +25,9 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A layer that covers less of the picture than this counts as almost empty.
+const THIN: f64 = 0.05;
+
 /// The field a layer's name is typed in.
 pub(super) const NAME: &str = "layer.name";
 
@@ -102,6 +105,31 @@ impl Workbench {
         visible
     }
 
+    /// The same for a tool that only changes the pixels there are. When there
+    /// are hardly any, the status bar says so: otherwise the tool would seem to
+    /// do nothing.
+    pub(super) fn may_recolour(&mut self, cx: &mut Context<Self>) -> bool {
+        let may = self.may_touch(cx);
+        if may && let Some(why) = self.thin_layer() {
+            self.say(why, cx);
+        }
+        may
+    }
+
+    /// What to say when only the active layer changes and it has next to
+    /// nothing to show for it, a line drawn a moment ago for one.
+    pub(super) fn thin_layer(&self) -> Option<String> {
+        let stack = self.document()?.stack();
+        let layer = stack.layer();
+        let thin = stack.layers().len() > 1 && layer.cover(stack.size()) < THIN;
+        thin.then(|| {
+            format!(
+                "Only the layer \"{}\" changes, and it is almost empty: choose another one under Layers",
+                layer.look.name
+            )
+        })
+    }
+
     pub(super) fn look(&self) -> Option<&Look> {
         Some(&self.document()?.stack().layer().look)
     }
@@ -132,8 +160,7 @@ impl Workbench {
     /// The layers can change now; otherwise the status bar says what is in
     /// the way. Work going on was started for the layers as they are.
     fn may_arrange(&mut self, cmd: Cmd, cx: &mut Context<Self>) -> bool {
-        if self.work.is_some() {
-            self.say(BUSY, cx);
+        if self.is_busy(cx) {
             return false;
         }
         if !self.document().is_some_and(super::Document::takes_layers) {

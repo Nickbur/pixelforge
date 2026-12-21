@@ -143,7 +143,7 @@ impl Workbench {
     }
 
     fn cut_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let finish = self.finish();
@@ -336,7 +336,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let Some(pixels) = self.document().map(|d| d.stack().pixels().clone()) else {
@@ -365,7 +365,7 @@ impl Workbench {
         if cmd == Cmd::Upscale {
             return self.upscale(window, cx);
         }
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let Some(document) = self.document() else {

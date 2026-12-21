@@ -380,7 +380,7 @@ impl Workbench {
             );
             match then {
                 Some(Then::Open(path)) => this.load(path, window, cx),
-                Some(Then::Close) => cx.quit(),
+                Some(Then::Close) => this.leave(cx),
                 None => {}
             }
         });
