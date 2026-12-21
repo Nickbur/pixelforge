@@ -40,6 +40,15 @@ impl ToolId {
             .find(|tool| tool.id == self)
             .expect("every tool is in a group")
     }
+
+    /// Whether all it does is change the pixels the active layer has.
+    pub fn changes_layer(self) -> bool {
+        use ToolId::{Curves, Cutout, Detail, Effects, Levels, Light, Retouch};
+        matches!(
+            self,
+            Light | Levels | Curves | Detail | Effects | Retouch | Cutout
+        )
+    }
 }
 
 pub struct Tool {
@@ -529,7 +538,7 @@ pub const GROUPS: &[&[Tool]] = &[
             sections: &[Section {
                 title: "",
                 controls: &[
-                    field("text.words", "Text", "Type, then click the picture"),
+                    field("text.words", "Text", "Type, or click the picture first"),
                     choice(
                         "text.font",
                         "Font",

@@ -72,21 +72,27 @@ fn name_of(display: &dyn PlatformDisplay) -> Option<u64> {
     Some(high ^ low)
 }
 
+/// The window as Windows knows it.
+#[cfg(windows)]
+pub fn handle_of(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
 /// The bounds of a window that fills nothing. GPUI tells those from before it
 /// was snapped to a side of the monitor, so the system is asked. They are
 /// counted as GPUI does when it opens a window: the area inside, with the
 /// borders shared out evenly around it.
 #[cfg(windows)]
 fn standing(window: &Window) -> Option<Bounds<Pixels>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
-    let handle = HasWindowHandle::window_handle(window).ok()?.as_raw();
-    let RawWindowHandle::Win32(handle) = handle else {
-        return None;
-    };
-    let window_handle = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let window_handle = handle_of(window)?;
     let (mut outside, mut inside) = (RECT::default(), RECT::default());
     // SAFETY: both only write the rectangle they are given.
     let is_told = unsafe {

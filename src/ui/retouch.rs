@@ -16,7 +16,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let (Some(at), Some(document)) = (self.pixel_at(at), self.document()) else {
@@ -31,7 +31,7 @@ impl Workbench {
     }
 
     pub(super) fn fix_all_eyes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.may_touch(cx) {
+        if !self.may_recolour(cx) {
             return;
         }
         let Some(document) = self.document() else {

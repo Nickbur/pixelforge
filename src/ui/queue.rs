@@ -58,6 +58,16 @@ impl Workbench {
         }
     }
 
+    /// Whether other work goes on. What can't wait is refused then, and the
+    /// status bar says why.
+    pub(super) fn is_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.work.is_some();
+        if busy {
+            self.say(BUSY, cx);
+        }
+        busy
+    }
+
     /// Do a command now, or in its turn when it can wait for one.
     pub(super) fn do_or_queue(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_wait(cmd) {

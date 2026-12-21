@@ -352,6 +352,9 @@ pub struct Workbench {
     /// The gradient or the shape being drawn.
     line: Option<((f64, f64), (f64, f64))>,
     pub(crate) lifted: Option<painting::Lifted>,
+    /// Where the words typed next go: the picture was clicked before there were
+    /// any.
+    text_at: Option<(f64, f64)>,
     /// The same as the tiles show it now.
     raised: Option<(Floating, Seat)>,
     /// The open list of steps to undo or to redo.
@@ -380,6 +383,9 @@ pub struct Workbench {
     saving: saving::Saving,
     /// What waits for the picture to be saved.
     after_save: Option<Then>,
+    /// The question about unsaved changes is answered: nothing asks again on the
+    /// way out.
+    leaving: bool,
     /// A file the Save dialog has warned about replacing.
     replaces: Option<PathBuf>,
     /// The size of the file to be, and the options it was counted for.
@@ -496,6 +502,7 @@ impl Workbench {
             stroke: None,
             line: None,
             lifted: None,
+            text_at: None,
             raised: None,
             steps: None,
             side: Bounds::default(),
@@ -511,6 +518,7 @@ impl Workbench {
             dialog_error: None,
             saving: saving::Saving::default(),
             after_save: None,
+            leaving: false,
             replaces: None,
             counted: None,
             counting: false,
@@ -642,6 +650,7 @@ impl Workbench {
         self.stroke = None;
         self.line = None;
         self.lifted = None;
+        self.text_at = None;
         self.raised = None;
         self.naming = None;
         self.look_before = None;
@@ -1027,17 +1036,23 @@ impl Workbench {
 
     // Closing
 
-    /// Asked by the system when the window is about to close. An unsaved
-    /// picture gets its question first.
-    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Asked by the system when the window is about to close or the app to quit.
+    /// An unsaved picture gets its question first.
+    pub(crate) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.leave_steps(window, cx);
         self.settle_lifted(window, cx);
-        if self.is_changed() {
+        if self.is_changed() && !self.leaving {
             self.ask(Then::Close, window, cx);
             return false;
         }
         self.save_settings();
         true
+    }
+
+    /// Quit without another question.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        self.leaving = true;
+        cx.quit();
     }
 
     /// The window has another place, size or state: kept for the next start

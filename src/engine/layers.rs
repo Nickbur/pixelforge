@@ -159,6 +159,16 @@ impl Layer {
         self.pyramid.full()
     }
 
+    /// How much of a picture of `size` it covers, from 0 to 1, as its smallest
+    /// size tells.
+    pub fn cover(&self, size: (u32, u32)) -> f64 {
+        let level = self.pyramid.depth() - 1;
+        let whole = Area::whole(size.0, size.1).halved(level);
+        let small = self.pyramid.level(level).as_raw().as_chunks::<4>().0;
+        let opaque: u64 = small.iter().map(|pixel| u64::from(pixel[3])).sum();
+        opaque as f64 / (255. * f64::from(whole.width) * f64::from(whole.height))
+    }
+
     pub fn mark(&self) -> u64 {
         self.mark
     }
@@ -695,6 +705,23 @@ mod tests {
             height: 1,
         };
         stack.shown(0, area, None).get_pixel(0, 0).0
+    }
+
+    #[test]
+    fn a_layer_knows_how_much_of_the_picture_it_covers() {
+        let stack = two(200, (40, 60));
+        let cover = |index: usize| stack.layers()[index].cover(stack.size());
+        assert_eq!(cover(0), 1.);
+        assert!((cover(1) - 0.01).abs() < 0.001, "{}", cover(1));
+        let large = two(3000, (1000, 1000));
+        assert!(large.layers()[1].cover(large.size()) < 0.001);
+        let nothing = Layer::of_piece(
+            Look::named("New"),
+            (200, 200),
+            (0, 0),
+            &RgbaImage::new(1, 1),
+        );
+        assert_eq!(nothing.cover((200, 200)), 0.);
     }
 
     #[test]

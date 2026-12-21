@@ -4,6 +4,7 @@
 
 use super::command::Cmd;
 use super::crop::MARGINS;
+use super::queue::BUSY;
 use super::run::needs_picture;
 use super::theme::{MONO, hsla, palette, tabular_numbers};
 use super::tools::{Control, REPLACE_HUE, Section, ToolId};
@@ -116,9 +117,10 @@ impl Workbench {
     ) -> Stateful<Div> {
         let p = palette(cx);
         let usable = self.usable(cmd);
-        let hint: SharedString = match cmd.key() {
-            Some(key) => format!("{} ({key})", cmd.label().trim_end_matches("...")).into(),
-            None => cmd.label().trim_end_matches("...").into(),
+        let hint: SharedString = match (self.why_dim(cmd), cmd.key()) {
+            (Some(why), _) => why.into(),
+            (None, Some(key)) => format!("{} ({key})", cmd.label().trim_end_matches("...")).into(),
+            (None, None) => cmd.label().trim_end_matches("...").into(),
         };
         let selector = format!("{cmd:?}");
         div()
@@ -152,6 +154,8 @@ impl Workbench {
     /// Whether a command would do something now.
     pub(super) fn usable(&self, cmd: Cmd) -> bool {
         match cmd {
+            // Work too short to show would only make them blink.
+            Cmd::Undo | Cmd::Redo if self.task.is_some() => false,
             Cmd::Undo => {
                 self.lifted.is_some() || self.document().is_some_and(|d| d.history.can_undo())
             }
@@ -169,6 +173,28 @@ impl Workbench {
         }
     }
 
+    /// Why Undo and Redo do nothing now, for their tooltips.
+    pub(super) fn why_dim(&self, cmd: Cmd) -> Option<&'static str> {
+        match cmd {
+            Cmd::Undo | Cmd::Redo if self.usable(cmd) => None,
+            Cmd::Undo | Cmd::Redo if self.task.is_some() => Some(BUSY),
+            Cmd::Undo => Some("Nothing to undo yet"),
+            Cmd::Redo => Some("Nothing to redo"),
+            _ => None,
+        }
+    }
+
+    /// Whether a button of a sub-panel has switched something on that waits
+    /// for the mouse, and switches it off again.
+    pub(super) fn is_on(&self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::QuickMask => self.quick_mask,
+            Cmd::PerspectiveCorners => self.quad.is_some(),
+            Cmd::Straighten => self.horizon,
+            _ => false,
+        }
+    }
+
     /// A button with words, outlined.
     pub(super) fn text_button(
         &self,
@@ -176,11 +202,16 @@ impl Workbench {
         cmd: Cmd,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = palette(cx);
+        let on = self.is_on(cmd);
         self.plain_button(
             label,
             cx.listener(move |this, _, window, cx| this.run(cmd, window, cx)),
             cx,
         )
+        .when(on, |button| {
+            button.bg(hsla(p.selected)).text_color(hsla(p.accent))
+        })
     }
 
     pub(super) fn plain_button(
