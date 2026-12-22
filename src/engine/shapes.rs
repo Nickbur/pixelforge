@@ -134,6 +134,13 @@ impl Shape {
         !matches!(self.kind, Kind::Line | Kind::Arrow)
     }
 
+    /// The paint of its line. An open shape has no inside, so with no outline
+    /// the line takes the fill's paint, or nothing would be seen.
+    pub fn stroke(&self) -> Option<Rgba<u8>> {
+        self.outline
+            .or_else(|| self.fill.filter(|_| !self.is_closed()))
+    }
+
     /// The shape as a line through points, for showing it while it is drawn.
     pub fn outline(&self) -> Vec<(f64, f64)> {
         let (left, top, right, bottom) = self.edges();
@@ -220,7 +227,7 @@ impl Shape {
             (bottom + reach).ceil() as i64,
             size,
         )?;
-        let (stroke, stroke_alpha) = self.outline.map_or(("none".into(), 0.), colour);
+        let (stroke, stroke_alpha) = self.stroke().map_or(("none".into(), 0.), colour);
         let (fill, fill_alpha) = match self.fill {
             Some(paint) if !open => colour(paint),
             _ => ("none".into(), 0.),
@@ -383,6 +390,23 @@ mod tests {
             ..shape(Kind::Line)
         };
         assert!(outside.draw((200, 200)).is_none());
+    }
+
+    #[test]
+    fn a_line_with_only_a_fill_is_drawn_in_it() {
+        for kind in [Kind::Line, Kind::Arrow] {
+            let filled = Shape {
+                outline: None,
+                ..shape(kind)
+            };
+            let drawn = filled.draw((200, 200)).unwrap();
+            assert_eq!(at(&drawn, 50, 40), BLUE, "{kind:?}");
+        }
+        let closed = Shape {
+            outline: None,
+            ..shape(Kind::Rectangle)
+        };
+        assert_eq!(closed.stroke(), None);
     }
 
     fn text(words: &str) -> Text {

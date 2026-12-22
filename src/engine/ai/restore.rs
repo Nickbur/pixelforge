@@ -13,15 +13,18 @@ use rayon::prelude::*;
 const MARGIN: u32 = 16;
 
 /// Run a model over a picture in tiles of `side` pixels, each `scale` times
-/// larger in the answer. Transparency isn't a colour; it is scaled by itself.
+/// larger in the answer and then `shrink` times smaller, square by square, so
+/// only the final size is ever kept whole. Transparency isn't a colour; it is
+/// scaled by itself.
 fn in_tiles(
     pixels: &RgbaImage,
     model: Model,
     side: u32,
-    scale: u32,
+    (scale, shrink): (u32, u32),
     job: &Job,
 ) -> Result<RgbaImage, Trouble> {
     let (width, height) = pixels.dimensions();
+    let grown = scale / shrink;
     let step = side - 4 * MARGIN;
     let starts = |length: u32| -> Vec<i64> {
         (0..length.div_ceil(step))
@@ -30,7 +33,7 @@ fn in_tiles(
     };
     let (columns, rows) = (starts(width), starts(height));
     let count = (columns.len() * rows.len()) as f32;
-    let (wide, high) = ((width * scale) as usize, (height * scale) as usize);
+    let (wide, high) = ((width * grown) as usize, (height * grown) as usize);
     let mut sums = vec![[0f32; 4]; wide * high];
     let mirrored = |at: i64, length: u32| -> u32 {
         let length = i64::from(length);
@@ -60,21 +63,33 @@ fn in_tiles(
         let big = (side * scale) as usize;
         let inner = MARGIN * scale;
         let used = side * scale - 2 * inner;
-        for y in 0..used {
-            let row = top * i64::from(scale) + i64::from(y + inner);
-            if row < 0 || row >= high as i64 {
+        let square = (shrink * shrink) as f32;
+        // Where an answer's pixel goes; the places left of and above the
+        // picture are mirrored ones.
+        let place = |start: i64, at: u32, length: usize| {
+            let at = start * i64::from(scale) + i64::from(at + inner);
+            (at >= 0)
+                .then(|| (at / i64::from(shrink)) as usize)
+                .filter(|place| *place < length)
+        };
+        for y in (0..used).step_by(shrink as usize) {
+            let Some(row) = place(top, y, high) else {
                 continue;
-            }
-            for x in 0..used {
-                let column = left * i64::from(scale) + i64::from(x + inner);
-                if column < 0 || column >= wide as i64 {
+            };
+            for x in (0..used).step_by(shrink as usize) {
+                let Some(column) = place(left, x, wide) else {
                     continue;
-                }
+                };
                 let part = fade(x, used, 2 * inner) * fade(y, used, 2 * inner);
-                let from = (y + inner) as usize * big + (x + inner) as usize;
-                let sum = &mut sums[row as usize * wide + column as usize];
+                let sum = &mut sums[row * wide + column];
                 for (channel, sum) in sum[..3].iter_mut().enumerate() {
-                    *sum += data[channel * big * big + from] * part;
+                    let plane = &data[channel * big * big..];
+                    let mut value = 0.;
+                    for down in 0..shrink {
+                        let from = (y + inner + down) as usize * big + (x + inner) as usize;
+                        value += plane[from..from + shrink as usize].iter().sum::<f32>();
+                    }
+                    *sum += value / square * part;
                 }
                 sum[3] += part;
             }
@@ -111,21 +126,19 @@ pub fn upscaled(
     job: &Job,
 ) -> Result<RgbaImage, Trouble> {
     match (twice, drawing) {
-        (true, false) => in_tiles(pixels, Model::UpscalePhoto2, 512, 2, job),
-        (false, false) => in_tiles(pixels, Model::UpscalePhoto4, 256, 4, job),
-        (false, true) => in_tiles(pixels, Model::UpscaleDrawing, 256, 4, job),
-        (true, true) => {
-            let large = in_tiles(pixels, Model::UpscaleDrawing, 256, 4, job)?;
-            let (width, height) = (pixels.width() * 2, pixels.height() * 2);
-            Ok(resize(&large, width, height, FilterType::Lanczos3))
-        }
+        (true, false) => in_tiles(pixels, Model::UpscalePhoto2, 512, (2, 1), job),
+        (false, false) => in_tiles(pixels, Model::UpscalePhoto4, 256, (4, 1), job),
+        (false, true) => in_tiles(pixels, Model::UpscaleDrawing, 256, (4, 1), job),
+        // The drawing model knows four times only: each square of its answer
+        // is made half as large again.
+        (true, true) => in_tiles(pixels, Model::UpscaleDrawing, 256, (4, 2), job),
     }
 }
 
 /// The picture without its noise; `strength` from 0 to 1 is how much of the
 /// model's answer is taken.
 pub fn denoised(pixels: &RgbaImage, strength: f32, job: &Job) -> Result<RgbaImage, Trouble> {
-    let mut clean = in_tiles(pixels, Model::Denoise, 512, 1, job)?;
+    let mut clean = in_tiles(pixels, Model::Denoise, 512, (1, 1), job)?;
     clean
         .par_iter_mut()
         .zip(pixels.as_raw())

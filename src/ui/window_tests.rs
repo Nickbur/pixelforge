@@ -9,7 +9,9 @@ use super::dialogs::{Dialog, Then};
 use super::tools::{GROUPS, REPLACE_HUE, ToolId};
 use super::values::Value;
 use super::viewport::Fit;
-use super::{Shown, Workbench, menus, theme, wheel};
+use super::{Drag, Shown, Task, Workbench, menus, theme, wheel};
+use crate::engine::job::Job;
+use crate::engine::mask::Mask;
 use crate::picture::Kind;
 use crate::settings::{Appearance, OpenZoom, Settings, Wheel};
 use crate::testing::Folder;
@@ -288,6 +290,41 @@ fn an_empty_window_waits_for_a_picture() {
     window.run(Cmd::Info);
     assert!(window.read(|this| matches!(this.shown, Shown::Nothing) && this.dialog.is_none()));
     assert!(!window.is_drawn("sub-panel"), "there is nothing to tell");
+}
+
+#[test]
+fn a_dim_button_says_why() {
+    let why = |window: &mut Window, cmd| window.read(|this| this.why_dim(cmd));
+    let mut window = Window::new("dim-empty", Settings::default());
+    for cmd in [Cmd::RotateLeft, Cmd::Next, Cmd::Slideshow, Cmd::NewLayer] {
+        assert_eq!(
+            why(&mut window, cmd),
+            Some("Open a picture first"),
+            "{cmd:?}"
+        );
+    }
+    assert_eq!(why(&mut window, Cmd::Open), None);
+
+    let mut window = Window::with("dim-alone", &[("a.png", 60, 40)]);
+    assert_eq!(why(&mut window, Cmd::RotateLeft), None);
+    assert_eq!(
+        why(&mut window, Cmd::Next),
+        Some("No other pictures in this folder")
+    );
+    for (cmd, reason) in [
+        (Cmd::LayerUp, "The layer is at the top already"),
+        (Cmd::LayerDown, "There is no layer under this one"),
+        (Cmd::MergeAll, "There is one layer only"),
+        (Cmd::DeleteLayer, "A picture keeps one layer at least"),
+    ] {
+        assert_eq!(why(&mut window, cmd), Some(reason), "{cmd:?}");
+    }
+    assert!(
+        why(&mut window, Cmd::MergeLayers)
+            .unwrap()
+            .starts_with("Select the layers")
+    );
+    assert_eq!(why(&mut window, Cmd::NewLayer), None);
 }
 
 #[test]
@@ -1058,6 +1095,35 @@ fn the_right_button_selects_whatever_the_tool() {
 }
 
 #[test]
+fn the_crop_frame_s_size_shows_while_it_is_drawn_and_its_menu_starts_with_crop() {
+    let mut window = Window::with("crop-size", &[("a.png", 600, 400)]);
+    let at = |window: &mut Window, x, y| window.read(|this| this.place((x, y)));
+    let (a, b) = (at(&mut window, 100., 80.), at(&mut window, 300., 200.));
+    window
+        .cx
+        .simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+    for position in [point((a.x + b.x) / 2., (a.y + b.y) / 2.), b] {
+        window.cx.simulate_event(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+    }
+    window.cx.run_until_parked();
+    assert_eq!(window.notice(), "200 x 120 px");
+    window
+        .cx
+        .simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
+    window.settle();
+    let first = |window: &mut Window| window.read(|this| this.menu_groups()[0][0]);
+    assert_eq!(first(&mut window), Cmd::Crop, "the viewer");
+    window.run(Cmd::Editor);
+    window.run(Cmd::Tool(ToolId::Crop));
+    assert!(window.read(|this| this.crop.is_some()));
+    assert_eq!(first(&mut window), Cmd::Crop, "the editor");
+}
+
+#[test]
 fn in_the_viewer_the_left_button_draws_the_crop_frame() {
     let files = [("a.png", 600, 400), ("b.png", 600, 400)];
     let mut window = Window::with("viewer-crop", &files);
@@ -1769,6 +1835,28 @@ fn every_filter_tool_has_its_preview() {
 }
 
 #[test]
+fn a_turn_that_would_pass_200_megapixels_is_refused() {
+    // A strip 40000 pixels long, turned by 45 degrees, needs a box of 800
+    // megapixels around it.
+    let mut window = Window::with("turned-too-large", &[("a.png", 40_000, 2)]);
+    window.run(Cmd::Tool(ToolId::Warp));
+    window.update(|this, window, cx| {
+        this.panel_open = true;
+        this.set_value("warp.angle", Value::Number(45.), window, cx);
+    });
+    window.run(Cmd::Confirm);
+    assert!(
+        window
+            .notice()
+            .starts_with("The picture would grow past 200 megapixels"),
+        "{}",
+        window.notice()
+    );
+    let size = window.read(|this| this.document().unwrap().stack().size());
+    assert_eq!(size, (40_000, 2));
+}
+
+#[test]
 fn levels_and_balance_are_kept_for_each_channel() {
     let mut window = Window::with("channels", &[("a.png", 300, 200)]);
     window.run(Cmd::Tool(ToolId::Levels));
@@ -2281,7 +2369,10 @@ fn two_pictures_are_compared() {
             .starts_with("The difference needs two pictures of one size")
     );
     compare(&mut window, "gone.png");
-    assert_eq!(window.notice(), "gone.png is gone");
+    assert_eq!(
+        window.notice(),
+        "gone.png is gone. The file was moved, renamed or deleted. Open it from its new place."
+    );
     window.keys("escape");
     assert!(window.read(|this| this.compare.is_none()));
 }
@@ -2470,6 +2561,44 @@ fn one_frame_is_saved_as_a_picture_of_its_own() {
     let error = window.read(|this| this.dialog_error.clone().unwrap());
     assert!(error.starts_with("wave.gif has several frames"));
     assert_eq!(window.read(|this| this.document().unwrap().frames.len()), 2);
+}
+
+#[test]
+fn a_picture_saved_as_a_frame_keeps_its_changes_for_its_own_file() {
+    let mut window = Window::with("still-frame", &[("a.png", 40, 30)]);
+    window.run(Cmd::RotateRight);
+    window.run(Cmd::SaveFrame);
+    window.type_into("save.name", "copy");
+    window.keys("enter");
+    assert_eq!(window.notice(), "Saved copy.png");
+    assert_eq!(window.name(), "a.png");
+    assert!(
+        window.read(Workbench::is_changed),
+        "a.png itself is not turned yet"
+    );
+}
+
+#[test]
+fn a_file_with_deeper_colors_asks_before_it_is_saved_over() {
+    let mut window = Window::new("deep-save", Settings::default());
+    let path = window.folder.0.join("deep.png");
+    image::DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+        40,
+        30,
+        image::Rgba([1000u16, 2000, 3000, 65535]),
+    ))
+    .save(&path)
+    .unwrap();
+    window.open(path);
+    window.run(Cmd::RotateRight);
+    window.command("s");
+    window.click("Save");
+    let asked = window.read(|this| this.dialog_error.clone()).unwrap();
+    assert!(asked.starts_with("deep.png has deeper colors"), "{asked}");
+    window.click("Save");
+    assert_eq!(window.notice(), "Saved deep.png");
+    assert!(!window.read(Workbench::is_changed));
+    assert!(!window.read(|this| this.document().unwrap().picture.reduced));
 }
 
 #[test]
@@ -3062,4 +3191,614 @@ fn a_dropped_file_opens() {
     window.cx.simulate_event(FileDropEvent::Submit { position });
     window.settle();
     assert_eq!(window.name(), "dropped.png");
+}
+
+fn hold(window: &mut Window, at: Point<Pixels>) {
+    window
+        .cx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    window.settle();
+}
+
+fn move_held(window: &mut Window, to: Point<Pixels>) {
+    window.cx.simulate_event(MouseMoveEvent {
+        position: to,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    window.settle();
+}
+
+fn release(window: &mut Window, at: Point<Pixels>) {
+    window
+        .cx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    window.settle();
+}
+
+fn on_picture(window: &mut Window, x: f64, y: f64) -> Point<Pixels> {
+    window.read(|this| this.place((x, y)))
+}
+
+/// Make the open picture a file of two pages, the second of this size.
+fn add_page(window: &mut Window, width: u32, height: u32) {
+    window.update(|this, _, cx| {
+        let Shown::Picture(document) = &mut this.shown else {
+            panic!("a picture is open");
+        };
+        let pixels = std::sync::Arc::new(crate::testing::coordinates(width, height));
+        document
+            .frames
+            .push(crate::engine::layers::Stack::of(pixels, false));
+        document.picture.kind = Kind::Pages;
+        cx.notify();
+    });
+}
+
+fn frame_pixel(window: &mut Window, frame: usize, x: u32, y: u32) -> [u8; 4] {
+    window.read(|this| {
+        let frames = &this.document().unwrap().frames;
+        frames[frame].flat().get_pixel(x, y).0
+    })
+}
+
+#[test]
+fn undo_pressed_while_painting_ends_the_stroke_and_takes_it_back() {
+    let mut window = Window::with("stroke-undo", &[("a.png", 600, 400)]);
+    window.run(Cmd::RotateLeft);
+    window.keys("b");
+    let at = on_picture(&mut window, 200., 590.);
+    hold(&mut window, at);
+    window.command("z");
+    // The same place lies under the picture as it was before the turn.
+    move_held(&mut window, at);
+    release(&mut window, at);
+    assert_eq!(window.size(), (400, 600));
+    assert_eq!(labels(&mut window), ["Rotate left"]);
+}
+
+#[test]
+fn a_turn_asked_for_while_painting_comes_after_the_stroke() {
+    let mut window = Window::with("stroke-turn", &[("a.png", 600, 400)]);
+    window.keys("b");
+    let from = on_picture(&mut window, 590., 200.);
+    hold(&mut window, from);
+    window.run(Cmd::RotateLeft);
+    move_held(&mut window, from);
+    release(&mut window, from);
+    assert_eq!(labels(&mut window), ["Brush", "Rotate left"]);
+}
+
+#[test]
+fn a_layer_deleted_while_painting_keeps_its_pixels_to_itself() {
+    let mut window = Window::with("stroke-delete", &[("a.png", 600, 400)]);
+    window.run(Cmd::Layers);
+    window.run(Cmd::NewLayer);
+    window.keys("b");
+    let at = on_picture(&mut window, 300., 200.);
+    let before = pixel(&mut window, 300, 200);
+    hold(&mut window, at);
+    window.run(Cmd::DeleteLayer);
+    release(&mut window, at);
+    assert_eq!(labels(&mut window), ["New layer", "Brush", "Delete layer"]);
+    for _ in 0..3 {
+        window.command("z");
+    }
+    assert_eq!(pixel(&mut window, 300, 200), before);
+}
+
+#[test]
+fn undo_pressed_while_a_layer_row_is_held_lets_the_row_go() {
+    let mut window = Window::with("row-undo", &[("a.png", 600, 400)]);
+    window.run(Cmd::Layers);
+    window.run(Cmd::NewLayer);
+    let row = window.place("layer.1").center();
+    hold(&mut window, row);
+    window.command("z");
+    let below = point(row.x, row.y + px(60.));
+    move_held(&mut window, below);
+    release(&mut window, below);
+    let layers = window.read(|this| this.document().unwrap().stack().layers().len());
+    assert_eq!(layers, 1);
+}
+
+#[test]
+fn escape_while_a_curve_point_is_held_lets_the_point_go() {
+    let mut window = Window::with("curve-escape", &[("a.png", 200, 100)]);
+    window.run(Cmd::Tool(ToolId::Curves));
+    let first = window.inside("curve", 0.3, 0.5);
+    hold(&mut window, first);
+    release(&mut window, first);
+    let second = window.inside("curve", 0.7, 0.5);
+    hold(&mut window, second);
+    window.keys("escape");
+    move_held(&mut window, first);
+    release(&mut window, first);
+    assert_eq!(window.read(|this| this.curves[0].points().len()), 2);
+}
+
+#[test]
+fn a_result_that_resets_the_curve_lets_a_held_point_go() {
+    let mut window = Window::with("curve-result", &[("a.png", 200, 100)]);
+    window.run(Cmd::Tool(ToolId::Curves));
+    window.update(|this, window, cx| {
+        this.curves[0].grab((0.3, 0.6), 0.02);
+        this.curves[0].grab((0.7, 0.8), 0.02);
+        this.apply_recipe(window, cx);
+        this.drag = Some(Drag::Curve(2));
+    });
+    let at = window.inside("curve", 0.5, 0.5);
+    move_held(&mut window, at);
+    assert_eq!(window.read(|this| this.curves[0].points().len()), 2);
+}
+
+#[test]
+fn a_stroke_held_while_another_picture_is_opened_is_asked_about() {
+    let files = [("a.png", 600, 400), ("b.png", 30, 20)];
+    let mut window = Window::with("stroke-open", &files);
+    let next = window.folder.0.join("b.png");
+    window.keys("b");
+    let at = on_picture(&mut window, 300., 200.);
+    hold(&mut window, at);
+    window.open(next);
+    assert!(window.read(|this| matches!(this.dialog, Some(Dialog::Unsaved(_)))));
+    assert_eq!(labels(&mut window), ["Brush"]);
+}
+
+#[test]
+fn a_new_picture_comes_with_nothing_held() {
+    let files = [("a.png", 60, 40), ("b.png", 30, 20)];
+    let mut window = Window::with("held-open", &files);
+    let next = window.folder.0.join("b.png");
+    window.update(|this, window, cx| {
+        this.open(next, window, cx);
+        this.drag = Some(Drag::Layer(3));
+    });
+    assert_eq!(window.read(|this| this.drag), None);
+}
+
+#[test]
+fn a_selection_stays_behind_on_a_page_of_another_size() {
+    let mut window = Window::with("page-selection", &[("a.png", 60, 40)]);
+    add_page(&mut window, 600, 400);
+    window.command("a");
+    window.run(Cmd::FrameForward);
+    assert_eq!(selected(&mut window), None);
+    window.keys("b");
+    let at = on_picture(&mut window, 500., 300.);
+    window.drag(&[at, at], Modifiers::none());
+    assert_eq!(labels(&mut window), ["Select all", "Brush"]);
+}
+
+#[test]
+fn undo_does_not_bring_the_selection_of_a_page_of_another_size() {
+    let mut window = Window::with("page-undo", &[("a.png", 60, 40)]);
+    add_page(&mut window, 600, 400);
+    window.command("a");
+    window.command("d");
+    window.run(Cmd::FrameForward);
+    window.command("z");
+    assert_eq!(selected(&mut window), None);
+    window.keys("b");
+    let at = on_picture(&mut window, 500., 300.);
+    window.drag(&[at, at], Modifiers::none());
+}
+
+#[test]
+fn the_crop_frame_starts_anew_on_a_page_of_another_size() {
+    let mut window = Window::with("page-crop", &[("a.png", 600, 400)]);
+    add_page(&mut window, 60, 40);
+    window.run(Cmd::Tool(ToolId::Crop));
+    window.run(Cmd::FrameForward);
+    let frame = window.read(|this| this.crop);
+    assert_eq!(frame, Some(CropFrame::whole(60, 40)));
+}
+
+#[test]
+fn lifted_pixels_are_put_down_on_their_own_page_before_another_shows() {
+    let mut window = Window::with("page-lifted", &[("a.png", 60, 40)]);
+    add_page(&mut window, 600, 400);
+    window.run(Cmd::Tool(ToolId::Move));
+    window.keys("right");
+    window.update(|this, window, cx| {
+        this.set_value("frames.at", Value::Number(2.), window, cx);
+    });
+    assert!(window.read(|this| this.lifted.is_none()));
+    assert_eq!(labels(&mut window), ["Move"]);
+    assert_eq!(frame_pixel(&mut window, 0, 0, 0)[3], 0);
+    assert_eq!(frame_pixel(&mut window, 1, 0, 0), [0, 0, 0, 255]);
+}
+
+#[test]
+fn brush_marks_and_corners_are_dropped_when_the_picture_changes_shape() {
+    let mut window = Window::with("shape-marks", &[("a.png", 600, 400)]);
+    window.run(Cmd::Tool(ToolId::Cutout));
+    let at = on_picture(&mut window, 300., 200.);
+    window.drag(&[at, at], Modifiers::none());
+    assert!(window.read(|this| this.marks.keep.is_some()));
+    window.run(Cmd::RotateLeft);
+    assert!(window.read(|this| this.marks.keep.is_none()));
+    let low = on_picture(&mut window, 200., 500.);
+    window.drag(&[low, low], Modifiers::none());
+    window.command("z");
+    assert!(window.read(|this| this.marks.keep.is_none()));
+
+    window.run(Cmd::Tool(ToolId::Warp));
+    window.run(Cmd::PerspectiveCorners);
+    window.run(Cmd::RotateLeft);
+    assert!(window.read(|this| this.quad.is_none()));
+}
+
+#[test]
+fn a_stroke_on_an_animation_stops_it_and_stays_on_its_frame() {
+    let mut window = Window::new("animation-stroke", Settings::default());
+    let path = animation(&window.folder);
+    window.open(path);
+    let original = [0, 1, 2].map(|frame| frame_pixel(&mut window, frame, 6, 6));
+    window.keys("b");
+    let (from, to) = (
+        on_picture(&mut window, 1., 1.),
+        on_picture(&mut window, 6., 6.),
+    );
+    hold(&mut window, from);
+    window.pass(Duration::from_millis(500));
+    move_held(&mut window, to);
+    release(&mut window, to);
+    let now = window.read(|this| {
+        let document = this.document().unwrap();
+        (document.frame, document.playing)
+    });
+    assert_eq!(now, (0, false));
+    assert_ne!(frame_pixel(&mut window, 0, 6, 6), original[0]);
+    assert_eq!(frame_pixel(&mut window, 1, 6, 6), original[1]);
+    window.command("z");
+    assert_eq!(frame_pixel(&mut window, 0, 6, 6), original[0]);
+}
+
+#[test]
+fn work_on_an_animation_lands_on_the_frame_it_started_on() {
+    let mut window = Window::new("animation-work", Settings::default());
+    let path = animation(&window.folder);
+    window.open(path);
+    let second = frame_pixel(&mut window, 1, 4, 4);
+    window.command("a");
+    window.update(|this, window, cx| {
+        this.foreground = image::Rgba([0, 90, 0, 255]);
+        this.run(Cmd::FillSelection, window, cx);
+        assert!(!this.document().unwrap().playing);
+        this.run(Cmd::FrameForward, window, cx);
+    });
+    assert_eq!(frame_pixel(&mut window, 0, 4, 4), [0, 90, 0, 255]);
+    assert_eq!(frame_pixel(&mut window, 1, 4, 4), second);
+    assert_eq!(window.read(|this| this.document().unwrap().frame), 0);
+}
+
+#[test]
+fn lifting_and_pasting_stop_an_animation() {
+    let mut window = Window::new("animation-lift", Settings::default());
+    let path = animation(&window.folder);
+    window.open(path);
+    let playing = |window: &mut Window| window.read(|this| this.document().unwrap().playing);
+    window.run(Cmd::Tool(ToolId::Move));
+    window.keys("right");
+    assert!(!playing(&mut window), "lifted");
+    window.keys("escape");
+    window.command("c");
+    window.run(Cmd::PlayPause);
+    assert!(playing(&mut window));
+    window.command("v");
+    assert!(!playing(&mut window), "pasted");
+}
+
+#[test]
+fn a_row_pressed_with_the_other_button_while_painting_ends_the_stroke_first() {
+    let mut window = Window::with("stroke-row", &[("a.png", 600, 400)]);
+    window.run(Cmd::Layers);
+    window.run(Cmd::NewLayer);
+    window.keys("b");
+    let at = on_picture(&mut window, 300., 200.);
+    let before = pixel(&mut window, 300, 200);
+    hold(&mut window, at);
+    let row = window.place("layer.0").center();
+    window
+        .cx
+        .simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    window.settle();
+    release(&mut window, at);
+    assert_eq!(labels(&mut window), ["New layer", "Brush"]);
+    window.command("z");
+    assert_eq!(pixel(&mut window, 300, 200), before);
+}
+
+#[test]
+fn a_middle_click_leaves_a_stroke_in_the_hand() {
+    let mut window = Window::with("stroke-middle", &[("a.png", 600, 400)]);
+    window.keys("b");
+    let at = on_picture(&mut window, 300., 200.);
+    hold(&mut window, at);
+    window
+        .cx
+        .simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    window.settle();
+    assert_eq!(window.read(|this| this.drag), Some(Drag::Paint));
+    window
+        .cx
+        .simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    window.settle();
+    release(&mut window, at);
+    window.drag(&[at, at], Modifiers::none());
+    assert_eq!(labels(&mut window), ["Brush", "Brush"]);
+}
+
+#[test]
+fn pasting_during_work_is_refused_so_the_work_keeps_its_layer() {
+    let mut window = Window::with("paste-busy", &[("a.png", 60, 40)]);
+    window.command("c");
+    window.update(|this, window, cx| {
+        this.run(Cmd::FlipVertical, window, cx);
+        this.run(Cmd::Paste, window, cx);
+        assert_eq!(this.notice.as_deref(), Some(super::queue::BUSY));
+        assert!(this.lifted.is_none());
+    });
+    assert_eq!(labels(&mut window), ["Flip vertically"]);
+}
+
+#[test]
+fn a_cancelled_cut_out_keeps_the_painted_strokes() {
+    let mut window = Window::with("cut-cancel", &[("a.png", 60, 40)]);
+    window.run(Cmd::Tool(ToolId::Cutout));
+    window.update(|this, window, cx| {
+        this.values.set("cutout.what", Value::Index(1));
+        this.values.set("cutout.hair", Value::On(false));
+        let object = Mask::rectangle((60, 40), (10., 10., 40., 30.));
+        this.select("Select", Some(object), window, cx);
+        let stroke = Mask::rectangle((60, 40), (0., 0., 5., 5.));
+        this.marks.keep = Some(std::sync::Arc::new(stroke));
+        this.run(Cmd::CutOut, window, cx);
+        this.task = Some(Task {
+            label: "Cutting out".to_string(),
+            done: None,
+            job: Some(Job::default()),
+        });
+        this.run(Cmd::CancelTask, window, cx);
+    });
+    assert!(window.read(|this| this.marks.keep.is_some()));
+    assert_eq!(labels(&mut window), ["Select"]);
+    window.run(Cmd::CutOut);
+    assert_eq!(labels(&mut window), ["Select", "Cut out"]);
+    assert!(window.read(|this| this.marks.keep.is_none()));
+    assert_eq!(pixel(&mut window, 2, 2)[3], 255, "kept by the stroke");
+}
+
+#[test]
+fn opening_a_dialog_stops_the_slideshow() {
+    let mut window = Window::with("dialog-show", &[("a.png", 9, 9), ("b.png", 9, 9)]);
+    window.keys("f5");
+    window.run(Cmd::EditMetadata);
+    window.pass(Duration::from_secs(9));
+    assert!(window.read(|this| this.slideshow.is_none()));
+    assert_eq!(window.name(), "a.png");
+    assert_eq!(
+        window.read(|this| this.dialog.clone()),
+        Some(Dialog::Metadata)
+    );
+}
+
+#[test]
+fn a_dialog_about_a_picture_closes_when_another_is_shown() {
+    let files = [("a.png", 60, 40), ("b.png", 30, 20)];
+    let mut window = Window::with("dialog-other", &files);
+    let (first, second) = (window.folder.0.join("a.png"), window.folder.0.join("b.png"));
+    window.run(Cmd::EditMetadata);
+    window.open(second.clone());
+    assert_eq!(window.read(|this| this.dialog.clone()), None);
+    // One opened while the next picture is on its way goes too.
+    window.update(|this, window, cx| {
+        this.open(first, window, cx);
+        this.open_dialog(Dialog::Resize, window, cx);
+    });
+    assert_eq!(window.read(|this| this.dialog.clone()), None);
+    window.run(Cmd::Settings);
+    window.open(second);
+    let settings = Some(Dialog::Settings(0));
+    assert_eq!(window.read(|this| this.dialog.clone()), settings);
+}
+
+#[test]
+fn a_place_chosen_for_one_picture_does_not_get_the_next_one() {
+    let files = [("a.png", 60, 40), ("b.png", 30, 20)];
+    let mut window = Window::with("save-as-other", &files);
+    let second = window.folder.0.join("b.png");
+    let chosen = window.folder.0.join("pier.png");
+    super::files::answer(chosen.clone());
+    window.run(Cmd::SaveAs);
+    window.update(|this, window, cx| {
+        this.run(Cmd::Confirm, window, cx);
+        this.show(super::load(&second), window, cx);
+    });
+    assert!(!chosen.exists());
+    assert!(window.notice().starts_with("Not saved: another picture"));
+}
+
+#[test]
+fn a_save_goes_on_when_another_picture_is_opened() {
+    let files = [("a.png", 60, 40), ("b.png", 30, 20)];
+    let mut window = Window::with("save-goes-on", &files);
+    let second = window.folder.0.join("b.png");
+    window.run(Cmd::Save);
+    window.update(|this, window, cx| {
+        this.fill_field("save.name", "copy".to_string(), window, cx);
+        this.run(Cmd::Confirm, window, cx);
+        this.open(second, window, cx);
+    });
+    assert!(window.folder.0.join("copy.png").exists());
+    assert_eq!(window.name(), "b.png");
+}
+
+#[test]
+fn work_given_up_for_another_picture_is_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let files = [("a.png", 60, 40), ("b.png", 30, 20)];
+    let mut window = Window::with("work-replaced", &files);
+    let second = window.folder.0.join("b.png");
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let seen = cancelled.clone();
+    window.update(|this, window, cx| {
+        let make = move |job: &Job| {
+            seen.store(job.check().is_err(), Ordering::SeqCst);
+            Ok(())
+        };
+        this.work_on("Upscaling 2x", window, cx, make, |_, (), _, _| {});
+        this.open(second, window, cx);
+    });
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert_eq!(window.name(), "b.png");
+}
+
+#[test]
+fn the_arrows_never_end_a_comparison_of_fitted_pictures() {
+    let files = [("a.png", 60, 40), ("b.png", 60, 40)];
+    let mut window = Window::with("compare-fitted", &files);
+    let other = window.folder.0.join("b.png");
+    window.update(|this, window, cx| this.start_compare(other, window, cx));
+    window.keys("right left shift-right");
+    assert_eq!(window.name(), "a.png");
+    assert!(window.read(|this| this.compare.is_some()));
+}
+
+/// A pixel of the difference of the two compared pictures.
+fn difference_at(window: &mut Window, x: u32, y: u32) -> [u8; 4] {
+    window.read(|this| {
+        let compare = this.compare.as_ref().unwrap();
+        let (stack, _) = compare.difference.as_ref().expect("a difference");
+        stack.flat().get_pixel(x, y).0
+    })
+}
+
+#[test]
+fn the_difference_follows_the_alignment_and_the_edits() {
+    let files = [("a.png", 200, 160), ("b.png", 200, 160)];
+    let mut window = Window::with("difference", &files);
+    let other = window.folder.0.join("b.png");
+    window.update(|this, window, cx| this.start_compare(other, window, cx));
+    window.run(Cmd::Difference);
+    assert_eq!(difference_at(&mut window, 100, 80), [0, 0, 0, 255]);
+
+    let from = window.inside("canvas", 0.5, 0.5);
+    let to = point(from.x + px(10.), from.y);
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    window.drag(&[from, to], alt);
+    let right = window.read(|this| this.compare.as_ref().unwrap().offset.0.round()) as u8;
+    assert!(right > 1, "moved by {right}");
+    // The red channel of these pictures counts the columns.
+    assert_eq!(difference_at(&mut window, 100, 80), [right, 0, 0, 255]);
+    let uncovered = difference_at(&mut window, 0, 80);
+    assert_eq!(uncovered, [0, 80, 0, 255], "the first as it is");
+
+    window.run(Cmd::FlipHorizontal);
+    let flipped = (199 - 100u8).abs_diff(100 - right);
+    assert_eq!(difference_at(&mut window, 100, 80), [flipped, 0, 0, 255]);
+
+    window.click("Side by side");
+    window.run(Cmd::FlipHorizontal);
+    window.click("Difference");
+    assert_eq!(difference_at(&mut window, 100, 80), [right, 0, 0, 255]);
+
+    window.run(Cmd::RotateLeft);
+    let shown = window.read(|this| this.compare.as_ref().unwrap().show_difference);
+    assert!(!shown, "side by side again: the sizes differ now");
+    assert!(
+        window
+            .notice()
+            .starts_with("The difference needs two pictures of one size")
+    );
+}
+
+#[test]
+fn the_eraser_brush_leaves_the_strokes_of_cut_out_alone() {
+    let mut window = Window::with("two-brushes", &[("a.png", 600, 400)]);
+    window.run(Cmd::Tool(ToolId::Cutout));
+    window.update(|this, _, _| this.values.set("cutout.brush", Value::Index(1)));
+    let marked = on_picture(&mut window, 100., 100.);
+    window.drag(&[marked, marked], Modifiers::none());
+    window.run(Cmd::Tool(ToolId::Retouch));
+    let clicked = on_picture(&mut window, 400., 300.);
+    hold(&mut window, clicked);
+    window.read(|this| {
+        let filled = this.erasing.as_ref().expect("the stroke being drawn");
+        assert_eq!((filled.at(100, 100), filled.at(400, 300)), (0, 255));
+    });
+    release(&mut window, clicked);
+    window.read(|this| {
+        let removed = this.marks.remove.as_ref().expect("Cut out waits for it");
+        assert_eq!((removed.at(100, 100), removed.at(400, 300)), (255, 0));
+        assert!(this.erasing.is_none());
+    });
+}
+
+#[test]
+fn a_long_message_is_shown_whole_under_the_pointer() {
+    let mut window = Window::with("long-notice", &[("a.png", 60, 40)]);
+    super::files::answer(window.folder.0.join("gone.png"));
+    window.run(Cmd::LoadSelection);
+    assert_eq!(
+        window.notice(),
+        "gone.png is gone. The file was moved, renamed or deleted. Open it from its new place."
+    );
+    let at = window.place("notice").center();
+    window.hover(at);
+    window.pass(Duration::from_secs(1));
+    assert!(window.is_drawn("whole-notice"));
+}
+
+#[test]
+fn a_slideshow_in_random_order_shows_every_picture_once() {
+    let files = ["a.png", "b.png", "c.png", "d.png"].map(|name| (name, 9, 9));
+    let mut window = Window::with("shuffle", &files);
+    window.update(|this, _, _| {
+        this.settings.slideshow_shuffle = true;
+        this.settings.slideshow_repeat = false;
+    });
+    window.keys("f5");
+    let mut shown = std::collections::BTreeSet::from([window.name()]);
+    for _ in 0..3 {
+        window.pass(Duration::from_millis(4100));
+        shown.insert(window.name());
+    }
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    window.pass(Duration::from_millis(4100));
+    assert!(
+        window.read(|this| this.slideshow.is_none()),
+        "all were shown"
+    );
+
+    window.update(|this, _, _| this.settings.slideshow_repeat = true);
+    window.keys("f5");
+    for _ in 0..9 {
+        let before = window.name();
+        window.pass(Duration::from_millis(4100));
+        assert_ne!(window.name(), before);
+    }
+    assert!(window.read(|this| this.slideshow.is_some()), "starts over");
+}
+
+#[test]
+fn leaving_the_steps_gives_back_marks_and_corners() {
+    let mut window = Window::with("steps-places", &[("a.png", 600, 400)]);
+    window.run(Cmd::RotateLeft);
+    window.run(Cmd::Tool(ToolId::Cutout));
+    let at = on_picture(&mut window, 200., 300.);
+    window.drag(&[at, at], Modifiers::none());
+    let corners = [(10., 10.), (90., 12.), (88., 70.), (8., 66.)];
+    window.update(|this, _, _| this.quad = Some(corners));
+    window.click("undo-steps");
+    window.update(|this, window, cx| this.show_step(1, window, cx));
+    assert!(window.read(|this| this.marks.keep.is_none() && this.quad.is_none()));
+    window.keys("escape");
+    assert!(window.read(|this| this.marks.keep.is_some()));
+    assert_eq!(window.read(|this| this.quad), Some(corners));
 }

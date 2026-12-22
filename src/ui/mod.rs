@@ -70,7 +70,7 @@ use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::*;
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +93,11 @@ const CROP_MARGIN: f32 = 28.;
 const NOTICE_STAYS: Duration = Duration::from_secs(7);
 /// How long the window has to rest before its place is written down.
 const WINDOW_RESTS: Duration = Duration::from_secs(1);
+
+/// Why a picture didn't open, for the status bar.
+fn in_words(error: &OpenError) -> String {
+    format!("{}. {}", error.what, error.advice)
+}
 
 /// A picture ready for the screen.
 pub(crate) struct Document {
@@ -188,11 +193,30 @@ pub(crate) enum Shown {
 /// A second picture next to the first (spec VW-04).
 pub(crate) struct Compare {
     document: Document,
-    /// The difference of the two, once made.
+    /// The difference of the two, as it was last made.
     difference: Option<(Stack, TileCache)>,
     show_difference: bool,
     /// How far the second is moved against the first, in picture pixels.
     offset: (f64, f64),
+    /// The first was changed or the second moved since the difference was
+    /// started.
+    outdated: bool,
+    /// The difference on its way. It goes when the comparison does.
+    making: Option<gpui_kit::Task<()>>,
+}
+
+impl Compare {
+    fn drop_difference(&mut self, window: &mut Window) {
+        if let Some((_, mut tiles)) = self.difference.take() {
+            tiles.clear(window);
+        }
+        self.outdated = true;
+    }
+
+    /// The offset in whole pixels, as the difference takes it.
+    fn shift(&self) -> (i64, i64) {
+        (self.offset.0.round() as i64, self.offset.1.round() as i64)
+    }
 }
 
 /// The outline of a selection while the mouse draws it.
@@ -290,6 +314,9 @@ pub struct Workbench {
     /// place; another edit has to wait.
     work: Option<u64>,
     works: u64,
+    /// Stops the work when another takes its place. A save has none: the file
+    /// it was asked for is still to be written.
+    drops: Option<Job>,
     /// The work is the opening of a picture.
     opening: bool,
     /// How far to turn over once it is open: the keys and the wheel went on
@@ -341,7 +368,9 @@ pub struct Workbench {
     pub(crate) quick_mask: bool,
     /// What the brush of an AI tool covered, and how that was last drawn.
     marks: models::Marks,
-    mark_films: [overlay::Film; 2],
+    /// The stroke of the AI eraser, apart from the marks that wait for Cut out.
+    erasing: Option<Arc<Mask>>,
+    mark_films: [overlay::Film; 3],
     /// The last cut-out, while its settings can still change it, and whether
     /// one of them has since.
     cut: Option<models::Cut>,
@@ -398,6 +427,8 @@ pub struct Workbench {
     /// Set while a slideshow runs; its number tells an old timer to stop.
     pub(crate) slideshow: Option<u64>,
     slideshows: u64,
+    /// What a slideshow in random order has shown in this round.
+    slides_seen: HashSet<PathBuf>,
     /// Counts histograms asked for, so an older one doesn't replace a newer.
     counts: u64,
     /// Tells an old animation timer to stop.
@@ -464,6 +495,7 @@ impl Workbench {
             generation: 0,
             work: None,
             works: 0,
+            drops: None,
             opening: false,
             turns: 0,
             notches: wheel::Notches::default(),
@@ -495,6 +527,7 @@ impl Workbench {
             film: overlay::Film::default(),
             quick_mask: false,
             marks: models::Marks::default(),
+            erasing: None,
             mark_films: Default::default(),
             cut: None,
             recut_waits: false,
@@ -527,6 +560,7 @@ impl Workbench {
             notices: 0,
             slideshow: None,
             slideshows: 0,
+            slides_seen: HashSet::new(),
             counts: 0,
             plays: 0,
             speed: 0,
@@ -586,8 +620,9 @@ impl Workbench {
 
     /// Show `path`, after asking about unsaved changes.
     pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        // What is lifted belongs to the picture about to go, and a look at an
-        // earlier step must not pass for a picture without changes.
+        // What is held or lifted belongs to the picture about to go, and a look
+        // at an earlier step must not pass for a picture without changes.
+        self.let_go(window, cx);
         self.leave_steps(window, cx);
         self.settle_lifted(window, cx);
         if self.is_changed() {
@@ -603,6 +638,7 @@ impl Workbench {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.waiting.clear();
+        self.close_picture_dialog(window, cx);
         let id = self.begin_work(format!("Opening {name}"), None, cx);
         let work = cx.background_spawn(async move {
             let loaded = load(&path);
@@ -642,12 +678,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One may have been opened while this picture was on its way.
+        self.close_picture_dialog(window, cx);
         self.forget_tiles(window);
         self.compare = None;
         self.drop_frame();
         self.outline = None;
         self.film.clear(window);
         self.stroke = None;
+        self.drag = None;
         self.line = None;
         self.lifted = None;
         self.text_at = None;
@@ -657,6 +696,7 @@ impl Workbench {
         self.steps = None;
         self.quick_mask = false;
         self.marks = models::Marks::default();
+        self.erasing = None;
         self.cut = None;
         self.preview.clear(window);
         self.reset_tool();
@@ -677,7 +717,7 @@ impl Workbench {
                     OpenZoom::Keep => {}
                 }
                 if playing {
-                    self.play(cx);
+                    self.play(window, cx);
                 }
                 self.prepare_crop();
             }
@@ -693,9 +733,7 @@ impl Workbench {
         }
         if let Some(compare) = &mut self.compare {
             compare.document.tiles.clear(window);
-            if let Some((_, tiles)) = &mut compare.difference {
-                tiles.clear(window);
-            }
+            compare.drop_difference(window);
         }
     }
 
@@ -723,6 +761,11 @@ impl Workbench {
     /// if it is still going on after a moment, with its progress when it comes
     /// with a job.
     fn begin_work(&mut self, label: String, job: Option<Job>, cx: &mut Context<Self>) -> u64 {
+        if let Some(replaced) = std::mem::replace(&mut self.drops, job.clone()) {
+            replaced.cancel();
+        }
+        // Its Cancel would stop the work that takes its place.
+        self.task = None;
         self.works += 1;
         let id = self.works;
         self.work = Some(id);
@@ -759,6 +802,7 @@ impl Workbench {
             return false;
         }
         self.work = None;
+        self.drops = None;
         self.opening = false;
         self.task = None;
         true
@@ -821,10 +865,10 @@ impl Workbench {
 
     // Animations
 
-    fn play(&mut self, cx: &mut Context<Self>) {
+    fn play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plays += 1;
         let run = self.plays;
-        cx.spawn(async move |this, cx: &mut AsyncApp| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Ok(Some(delay)) = this.update(cx, |this, _| {
                     let document = this.document()?;
@@ -834,13 +878,13 @@ impl Workbench {
                     return;
                 };
                 cx.background_executor().timer(delay).await;
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if this.plays == run
-                        && let Some(document) = this.document_mut()
+                        && let Some(document) = this.document()
                         && document.playing
                     {
-                        document.frame = (document.frame + 1) % document.frames.len();
-                        cx.notify();
+                        let next = (document.frame + 1) % document.frames.len();
+                        this.show_frame(next, window, cx);
                     }
                 });
             }
@@ -848,21 +892,60 @@ impl Workbench {
         .detach();
     }
 
-    fn step_frame(&mut self, step: isize, cx: &mut Context<Self>) {
+    fn step_frame(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(document) = self.document_mut() {
             document.playing = false;
             let count = document.frames.len() as isize;
-            document.frame = (document.frame as isize + step).rem_euclid(count) as usize;
-            self.follow_frame();
-            cx.notify();
+            let frame = (document.frame as isize + step).rem_euclid(count) as usize;
+            self.show_frame(frame, window, cx);
         }
     }
 
-    /// The pages of a file may differ in size.
-    fn follow_frame(&mut self) {
-        if let Some((width, height)) = self.picture_size() {
-            self.viewport.set_picture(width, height);
+    /// An edit belongs to one frame, so an animation waits on it.
+    fn stop_playing(&mut self) {
+        if let Some(document) = self.document_mut() {
+            document.playing = false;
         }
+    }
+
+    /// Every change of the frame or page on the screen comes through here: a
+    /// stroke and lifted pixels are put down on the one they were made on.
+    fn show_frame(&mut self, frame: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .document()
+            .is_none_or(|document| document.frame == frame)
+        {
+            return;
+        }
+        if self.drag == Some(Drag::Paint) {
+            self.drag = None;
+        }
+        self.end_stroke(window, cx);
+        self.settle_lifted(window, cx);
+        // A finished cut holds the pixels of its frame: changed here, it would
+        // lay them over another one.
+        self.cut = None;
+        let before = self.picture_size();
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        document.frame = frame;
+        // A frame that only goes by while the animation plays has no
+        // histogram to stop for; it is counted when the playing stops.
+        let still = !document.playing;
+        let (width, height) = document.stack().size();
+        // The pages of a file may differ in size.
+        if before != Some((width, height)) {
+            document.selection = None;
+            self.drop_places();
+            self.viewport.set_picture(width, height);
+            self.prepare_crop();
+        }
+        if still {
+            self.refresh_histogram(cx);
+        }
+        self.difference_outdated(window, cx);
+        cx.notify();
     }
 
     // Slideshow
@@ -875,6 +958,7 @@ impl Workbench {
         self.slideshows += 1;
         let run = self.slideshows;
         self.slideshow = Some(run);
+        self.slides_seen.clear();
         if !window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -901,13 +985,40 @@ impl Workbench {
     fn next_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (place, total) = self.siblings.place();
         if self.settings.slideshow_shuffle {
-            let step = 1 + random(total as u64 - 1) as isize;
-            self.turn(step, window, cx);
+            self.random_slide(window, cx);
         } else if place == total && !self.settings.slideshow_repeat {
             self.stop_slideshow(window, cx);
         } else {
             self.turn(1, window, cx);
         }
+    }
+
+    /// Every picture once in a random order, then all of them again when the
+    /// show is to start over.
+    fn random_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The one still opening has had no time on the screen.
+        if self.opening {
+            return;
+        }
+        let files = self.siblings.files();
+        let (place, _) = self.siblings.place();
+        let Some(current) = files.get(place - 1) else {
+            return;
+        };
+        self.slides_seen.insert(current.clone());
+        let all_seen = files.iter().all(|file| self.slides_seen.contains(file));
+        if all_seen && self.settings.slideshow_repeat {
+            self.slides_seen.retain(|seen| seen == current);
+        }
+        let unseen: Vec<&PathBuf> = files
+            .iter()
+            .filter(|file| !self.slides_seen.contains(*file))
+            .collect();
+        if unseen.is_empty() {
+            return self.stop_slideshow(window, cx);
+        }
+        let next = unseen[random(unseen.len() as u64) as usize].clone();
+        self.open(next, window, cx);
     }
 
     fn stop_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -938,10 +1049,12 @@ impl Workbench {
                             difference: None,
                             show_difference: false,
                             offset: (0., 0.),
+                            outdated: true,
+                            making: None,
                         });
                         cx.notify();
                     }
-                    Err(error) => this.say(error.what, cx),
+                    Err(error) => this.say(in_words(&error), cx),
                 }
             });
         })
@@ -951,67 +1064,119 @@ impl Workbench {
     fn stop_compare(&mut self, window: &mut Window) {
         if let Some(mut compare) = self.compare.take() {
             compare.document.tiles.clear(window);
-            if let Some((_, tiles)) = &mut compare.difference {
-                tiles.clear(window);
-            }
+            compare.drop_difference(window);
         }
     }
 
     /// Switch between the two pictures side by side and their difference.
     fn toggle_difference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = self.document().map(|d| d.stack().clone()) else {
-            return;
-        };
-        let own_profile = self.profile().cloned();
-        let Some(compare) = &mut self.compare else {
+        let Some(shown) = self.compare.as_ref().map(|compare| compare.show_difference) else {
             self.say("Pick a second picture first: View, Compare with...", cx);
             return;
         };
-        let second = compare.document.stack().clone();
-        let second_profile = compare.document.picture.profile.clone();
-        if first.size() != second.size() {
-            let (a, b) = (first.size(), second.size());
-            let text = format!(
+        if !shown && let Some(why) = self.unlike() {
+            self.say(why, cx);
+            return;
+        }
+        if let Some(compare) = &mut self.compare {
+            compare.show_difference = !shown;
+            // One from before the last change must not flash by.
+            if compare.outdated {
+                compare.drop_difference(window);
+            }
+        }
+        cx.notify();
+        self.make_difference(window, cx);
+    }
+
+    /// Why the two compared pictures have no difference to show.
+    fn unlike(&self) -> Option<String> {
+        let a = self.picture_size()?;
+        let b = self.compare.as_ref()?.document.stack().size();
+        (a != b).then(|| {
+            format!(
                 "The difference needs two pictures of one size: these are {}x{} and {}x{}",
                 a.0, a.1, b.0, b.1
-            );
-            self.say(text, cx);
+            )
+        })
+    }
+
+    /// The first picture changed, or the second moved against it.
+    pub(super) fn difference_outdated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(compare) = &mut self.compare {
+            compare.outdated = true;
+            self.make_difference(window, cx);
+        }
+    }
+
+    /// Move the second picture against the first, by window pixels.
+    pub(super) fn align(&mut self, by: (f64, f64), window: &mut Window, cx: &mut Context<Self>) {
+        let zoom = self.viewport.zoom();
+        let Some(compare) = &mut self.compare else {
+            return;
+        };
+        let before = compare.shift();
+        compare.offset.0 += by.0 / zoom;
+        compare.offset.1 += by.1 / zoom;
+        if compare.shift() != before {
+            self.difference_outdated(window, cx);
+        }
+    }
+
+    /// Make the difference off the main thread while it is shown, one at a time:
+    /// what changes meanwhile is taken up once that one has landed.
+    fn make_difference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unlike = self.unlike();
+        let own_profile = self.profile().cloned();
+        let Some(first) = self.document().map(|d| d.stack().clone()) else {
+            return;
+        };
+        let Some(compare) = &mut self.compare else {
+            return;
+        };
+        if !compare.show_difference || !compare.outdated || compare.making.is_some() {
             return;
         }
-        compare.show_difference = !compare.show_difference;
-        cx.notify();
-        if compare.difference.is_some() {
-            return;
+        if let Some(why) = unlike {
+            compare.show_difference = false;
+            compare.drop_difference(window);
+            return self.say(why, cx);
         }
-        let profiles = [own_profile, second_profile];
+        compare.outdated = false;
+        let second = compare.document.stack().clone();
+        let second_profile = compare.document.picture.profile.clone();
+        let (right, down) = compare.shift();
         let work = cx.background_spawn(async move {
-            let shown: Vec<_> = [first, second]
-                .into_iter()
-                .zip(profiles)
-                .map(|(stack, profile)| {
-                    let mut pixels = stack.flat();
-                    if let Some(profile) = profile {
-                        profile.show(Arc::make_mut(&mut pixels));
-                    }
-                    pixels
-                })
-                .collect();
-            let difference = crate::picture::stats::difference(&shown[0], &shown[1]);
+            let as_seen = |stack: Stack, profile: Option<Arc<Profile>>| {
+                let mut pixels = stack.flat();
+                if let Some(profile) = profile {
+                    profile.show(Arc::make_mut(&mut pixels));
+                }
+                pixels
+            };
+            let first = as_seen(first, own_profile);
+            let second = as_seen(second, second_profile);
+            // Where the second doesn't reach, the first shows as it is.
+            let mut placed = RgbaImage::new(first.width(), first.height());
+            image::imageops::replace(&mut placed, &*second, right, down);
+            let difference = crate::picture::stats::difference(&first, &placed);
             Stack::of(Arc::new(difference), false)
         });
-        let generation = self.generation;
-        cx.spawn_in(window, async move |this, cx| {
+        compare.making = Some(cx.spawn_in(window, async move |this, cx| {
             let difference = work.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.generation == generation
-                    && let Some(compare) = &mut this.compare
-                {
-                    compare.difference = Some((difference, TileCache::default()));
-                    cx.notify();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(compare) = &mut this.compare else {
+                    return;
+                };
+                compare.making = None;
+                let made = (difference, TileCache::default());
+                if let Some((_, mut before)) = compare.difference.replace(made) {
+                    before.clear(window);
                 }
+                cx.notify();
+                this.make_difference(window, cx);
             });
-        })
-        .detach();
+        }));
     }
 
     // Messages
@@ -1039,6 +1204,7 @@ impl Workbench {
     /// Asked by the system when the window is about to close or the app to quit.
     /// An unsaved picture gets its question first.
     pub(crate) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.let_go(window, cx);
         self.leave_steps(window, cx);
         self.settle_lifted(window, cx);
         if self.is_changed() && !self.leaving {

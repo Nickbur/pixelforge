@@ -55,6 +55,8 @@ pub struct Decoded {
     /// The file holds more about its layers than that: see
     /// [`super::Picture::simplified`].
     pub simplified: bool,
+    /// See [`super::Picture::reduced`].
+    pub reduced: bool,
 }
 
 pub fn decode(file: &[u8], most: u64) -> Option<Decoded> {
@@ -68,7 +70,11 @@ pub fn decode(file: &[u8], most: u64) -> Option<Decoded> {
     let (height, width) = (file.long()?, file.long()?);
     let depth = file.short()?;
     let mode = file.short()?;
-    if (width as u64).checked_mul(height as u64)? > most || width == 0 || height == 0 {
+    if (width as u64).checked_mul(height as u64)? > most
+        || width == 0
+        || height == 0
+        || ![1, 8, 16, 32].contains(&depth)
+    {
         return None;
     }
     let length = file.long()?;
@@ -82,7 +88,6 @@ pub fn decode(file: &[u8], most: u64) -> Option<Decoded> {
 
     let used = channels.min(5);
     let row = (width * depth).div_ceil(8);
-    let mut planes = vec![vec![0u8; width * height]; used];
     let lengths: Vec<usize> = if packed {
         (0..channels * height)
             .map(|_| if large { file.long() } else { file.short() })
@@ -90,6 +95,20 @@ pub fn decode(file: &[u8], most: u64) -> Option<Decoded> {
     } else {
         Vec::new()
     };
+    // The rows read here have to be in the file: a head that promises more is
+    // refused before memory is set aside for it. A packed row gives at most 128
+    // bytes for every two of its own.
+    let enough = if packed {
+        let rows = &lengths[..used * height];
+        rows.iter().all(|length| *length >= row.div_ceil(128) * 2)
+            && rows.iter().sum::<usize>() <= file.rest.len()
+    } else {
+        used * height * row <= file.rest.len()
+    };
+    if !enough {
+        return None;
+    }
+    let mut planes = vec![vec![0u8; width * height]; used];
     let mut line = vec![0u8; row];
     for (index, plane) in planes.iter_mut().enumerate() {
         for (y, out) in plane.chunks_exact_mut(width).enumerate() {
@@ -208,13 +227,27 @@ pub fn decode(file: &[u8], most: u64) -> Option<Decoded> {
         pixels = stack.flat().as_ref().clone();
     }
     let stack = stack.filter(|stack| looks_like(stack, &pixels));
+    // A PSD is saved in RGB at 8 bits, with a transparency and nothing else.
+    let reduced = depth > 8
+        || matches!(mode, CMYK | LAB | DUOTONE)
+        || channels > colours + usize::from(has_alpha);
     Some(Decoded {
         pixels,
         has_alpha,
         details,
         simplified: has_layers && !(whole && stack.is_some()),
+        reduced,
         layers: stack,
     })
+}
+
+/// Whether the head of a file names a picture of more than `most` pixels.
+pub fn too_large(file: &[u8], most: u64) -> bool {
+    let side = |at: usize| {
+        let bytes = file.get(at..at + 4)?.try_into().ok()?;
+        Some(u64::from(u32::from_be_bytes(bytes)))
+    };
+    matches!((side(14), side(18)), (Some(height), Some(width)) if height * width > most)
 }
 
 /// Whether the file has a finished picture, as it says itself.
@@ -227,8 +260,12 @@ fn is_finished(section: &[u8]) -> bool {
 fn layers_have_alpha(section: &[u8], large: bool) -> bool {
     let mut section = Cursor { rest: section };
     let mut count = || -> Option<i16> {
-        section.length(large)?;
-        Some(i16::from_be_bytes(section.take(2)?.try_into().ok()?))
+        let length = section.length(large)?;
+        let mut info = section.take(length)?;
+        if length == 0 {
+            info = psd_layers::deep_block(&mut section, large)?;
+        }
+        Some(i16::from_be_bytes(info.get(..2)?.try_into().ok()?))
     };
     count().is_some_and(|count| count < 0)
 }
@@ -492,5 +529,91 @@ mod tests {
             ..PLAIN
         };
         assert!(decode(&file(&unknown), 1000).is_none());
+    }
+
+    #[test]
+    fn what_saving_over_the_file_would_lose_is_told() {
+        let reduced = |sample: Sample| decode(&file(&sample), 1000).unwrap().reduced;
+        let colour = || vec![ramp(1), ramp(2), ramp(3)];
+        assert!(!reduced(Sample {
+            planes: colour(),
+            ..PLAIN
+        }));
+        assert!(!reduced(Sample {
+            mode: 2,
+            planes: vec![ramp(1)],
+            palette: vec![0; 768],
+            ..PLAIN
+        }));
+        assert!(
+            reduced(Sample {
+                mode: 1,
+                depth: 16,
+                planes: vec![vec![0; 16]],
+                ..PLAIN
+            }),
+            "16 bits"
+        );
+        assert!(
+            reduced(Sample {
+                mode: 4,
+                planes: vec![vec![0; 8]; 4],
+                ..PLAIN
+            }),
+            "inks"
+        );
+        let selection = [colour(), vec![ramp(4)]].concat();
+        assert!(
+            reduced(Sample {
+                planes: selection.clone(),
+                ..PLAIN
+            }),
+            "a saved selection"
+        );
+        assert!(
+            !reduced(Sample {
+                planes: selection,
+                alpha: true,
+                ..PLAIN
+            }),
+            "the transparency"
+        );
+    }
+
+    #[test]
+    fn a_head_that_promises_more_than_the_file_holds_is_refused_at_once() {
+        let good = || {
+            file(&Sample {
+                planes: vec![ramp(1), ramp(2), ramp(3)],
+                ..PLAIN
+            })
+        };
+        let mut deep = good();
+        deep[22..24].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(decode(&deep, u64::MAX).is_none(), "65535 bits a channel");
+        for packed in [false, true] {
+            let mut wide = file(&Sample {
+                planes: vec![ramp(1), ramp(2), ramp(3)],
+                packed,
+                ..PLAIN
+            });
+            wide[18..22].copy_from_slice(&199_000_000u32.to_be_bytes());
+            assert!(decode(&wide, u64::MAX).is_none(), "packed: {packed}");
+        }
+    }
+
+    #[test]
+    fn a_deep_picture_tells_its_transparency_in_a_block_of_its_own() {
+        let section = |count: [u8; 2]| {
+            let mut out = vec![0; 8];
+            out.extend(b"8BIMLr16");
+            out.extend(4u32.to_be_bytes());
+            out.extend(count);
+            out.extend([0, 0]);
+            out
+        };
+        assert!(layers_have_alpha(&section([0xFF, 0xFF]), false));
+        assert!(!layers_have_alpha(&section([0, 1]), false));
+        assert!(!layers_have_alpha(&[0; 8], false), "no such block");
     }
 }

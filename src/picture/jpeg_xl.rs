@@ -134,6 +134,8 @@ pub struct Read {
     pub frames: Vec<(RgbaImage, Duration)>,
     pub has_alpha: bool,
     pub details: Details,
+    /// More than 8 bits a channel, which the frames keep only 8 of.
+    pub deep: bool,
 }
 
 /// Read a file with jxl-oxide; `most` is the largest number of pixels to
@@ -157,7 +159,12 @@ pub fn decode(file: &[u8], most: u64) -> Option<Read> {
             f64::from(animation.tps_denominator) / f64::from(animation.tps_numerator.max(1))
         });
     let mut frames = Vec::new();
+    let mut bytes = 0;
     for index in 0..image.num_loaded_keyframes() {
+        if bytes > super::decode::MAX_ANIMATION_BYTES {
+            log::warn!("the animation is cut to {} frames", frames.len());
+            break;
+        }
         let render = image
             .render_frame(index)
             .inspect_err(|e| log::warn!("cannot draw the JPEG XL file: {e}"))
@@ -177,6 +184,7 @@ pub fn decode(file: &[u8], most: u64) -> Option<Read> {
             })
             .collect();
         let held = Duration::from_secs_f64(f64::from(render.duration()) * tick);
+        bytes += width as usize * height as usize * 4;
         frames.push((RgbaImage::from_raw(width, height, pixels)?, held));
     }
     let boxes = image.aux_boxes();
@@ -194,10 +202,12 @@ pub fn decode(file: &[u8], most: u64) -> Option<Read> {
         icc: Some(Arc::new(image.rendered_icc())),
         ..Details::default()
     };
+    let deep = image.image_header().metadata.bit_depth.bits_per_sample() > 8;
     (!frames.is_empty()).then_some(Read {
         frames,
         has_alpha,
         details,
+        deep,
     })
 }
 

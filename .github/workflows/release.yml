@@ -68,8 +68,6 @@ jobs:
 
             - name: Models and native libraries
               if: steps.runtime.outputs.cache-hit != 'true'
-              env:
-                  GH_TOKEN: ${{ github.token }}
               run: node scripts/get-runtime.mjs
 
             - name: Rust
@@ -230,8 +228,6 @@ jobs:
 
             - name: Models and native libraries
               if: steps.runtime.outputs.cache-hit != 'true'
-              env:
-                  GH_TOKEN: ${{ github.token }}
               run: node scripts/get-runtime.mjs
 
             - name: Rust

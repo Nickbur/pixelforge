@@ -68,7 +68,7 @@ function put(path, text) {
 }
 
 /** A network with `files` by the end of their address, and a tar that unpacks what each archive stands for. */
-function network(files, { signedIn = null, windows = false } = {}) {
+function network(files, { windows = false } = {}) {
     const asked = [];
     const io = {
         platform: windows ? 'win32' : 'darwin',
@@ -80,12 +80,6 @@ function network(files, { signedIn = null, windows = false } = {}) {
             return name ? new Response(files[name]) : new Response('', { status: 404 });
         },
         exec: (program, args) => {
-            if (program === 'gh') {
-                const name = args[args.indexOf('--pattern') + 1];
-                asked.push(`gh ${name}`);
-                if (!signedIn?.[name]) throw new Error('not signed in');
-                return writeFileSync(args[args.indexOf('--output') + 1], signedIn[name]);
-            }
             const [, archive, , folder, ...members] = args;
             if (archive.includes('native-')) {
                 for (const library of ['heif', 'raw', 'jxl'])
@@ -190,16 +184,6 @@ describe('run', () => {
         const { code, said } = await got(root, network(ALL).io);
         expect([code, said]).toEqual([1, expect.stringContaining('the SHA-256 of lib/libonnxruntime.1.dylib')]);
         expect(existsSync(join(root, ...LIBRARY))).toBe(false);
-    });
-
-    it('goes through gh while the repository is private', async () => {
-        const root = repository();
-        const { io, asked } = network({ 'onnxruntime-osx-arm64-1.0.tgz': 'runtime' }, { signedIn: ALL });
-        expect((await got(root, io)).code).toBe(0);
-        expect(asked).toContain('gh denoise.onnx');
-        const stranger = network({ 'onnxruntime-osx-arm64-1.0.tgz': 'runtime' });
-        const { code, said } = await got(repository(), stranger.io);
-        expect([code, said]).toEqual([1, expect.stringContaining('gh auth login')]);
     });
 
     it('throws away a file that is not the listed one', async () => {

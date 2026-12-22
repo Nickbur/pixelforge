@@ -64,6 +64,7 @@ impl Marks {
 }
 
 /// A finished cut, kept so its settings can still be changed.
+#[derive(Clone)]
 pub(crate) struct Cut {
     /// The picture before it.
     source: Arc<RgbaImage>,
@@ -162,7 +163,9 @@ impl Workbench {
             self.say("Click the object on the picture first", cx);
             return;
         }
-        let marks = std::mem::take(&mut self.marks);
+        // The strokes stay until the cut is made: Cancel or a failure must not
+        // lose them.
+        let marks = self.marks.clone();
         let make = {
             let (source, marks) = (source.clone(), marks.clone());
             move |job: &Job| {
@@ -190,11 +193,9 @@ impl Workbench {
             move |this, made, window, cx| {
                 let (found, finished) = match made {
                     Ok(made) => made,
-                    Err(text) => {
-                        this.marks = marks;
-                        return this.say(text, cx);
-                    }
+                    Err(text) => return this.say(text, cx),
                 };
+                this.marks = Marks::default();
                 let refined = finished.refined.clone();
                 this.lay_cut(finished, window, cx);
                 this.cut = Some(Cut {

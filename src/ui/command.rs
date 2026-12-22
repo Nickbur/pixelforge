@@ -258,7 +258,7 @@ impl Cmd {
 
 /// Where a key works: everywhere in the window, or only while no text field
 /// has the cursor.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Where {
     Window,
     Picture,
@@ -364,7 +364,7 @@ const KEYS: &[(&str, Cmd, Where)] = {
 
 /// Commands that have no key of their own at the start but may get one, next
 /// to all those in [`KEYS`].
-const MORE: [Cmd; 52] = [
+const MORE: [Cmd; 54] = [
     Cmd::SaveFrame,
     Cmd::EditMetadata,
     Cmd::About,
@@ -417,6 +417,8 @@ const MORE: [Cmd; 52] = [
     Cmd::Tool(ToolId::Effects),
     Cmd::Tool(ToolId::Overlay),
     Cmd::Tool(ToolId::Retouch),
+    Cmd::Tool(ToolId::Cutout),
+    Cmd::Tool(ToolId::Restore),
 ];
 
 thread_local! {
@@ -434,7 +436,7 @@ fn in_use() -> Vec<(String, Cmd, Where)> {
         match own.get(&cmd.name()) {
             None => out.push(((*keys).to_string(), *cmd, *place)),
             Some(keys) if !keys.is_empty() && !out.iter().any(|(_, listed, _)| listed == cmd) => {
-                out.push((keys.clone(), *cmd, *place));
+                out.push((keys.clone(), *cmd, place_of(keys, *place)));
             }
             Some(_) => {}
         }
@@ -445,6 +447,17 @@ fn in_use() -> Vec<(String, Cmd, Where)> {
         }
     }
     out
+}
+
+/// Where the user's own keys for a command work. Keys that type a letter stay
+/// out of the text fields, or Info set to "i" would open while a name is typed.
+fn place_of(keys: &str, place: Where) -> Where {
+    let types = Keystroke::parse_with_os(keys, HOST).is_ok_and(|keys| {
+        let held = keys.modifiers;
+        let letter = keys.key.chars().count() == 1 || keys.key == "space";
+        letter && !(held.control || held.alt || held.platform)
+    });
+    if types { Where::Picture } else { place }
 }
 
 pub const HOST: OperatingSystem = if cfg!(target_os = "macos") {
@@ -591,6 +604,37 @@ mod tests {
             MORE.iter()
                 .all(|cmd| !KEYS.iter().any(|(_, keyed, _)| keyed == cmd))
         );
+    }
+
+    #[test]
+    fn every_tool_can_have_a_key() {
+        let keyed = |tool| {
+            let cmd = Cmd::Tool(tool);
+            KEYS.iter().any(|(_, keyed, _)| *keyed == cmd) || MORE.contains(&cmd)
+        };
+        for tool in super::super::tools::GROUPS
+            .iter()
+            .flat_map(|group| group.iter())
+        {
+            assert!(keyed(tool.id), "{:?}", tool.id);
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_user_s_that_types_a_letter_leaves_text_fields_alone() {
+        OWN.with_borrow_mut(|own| {
+            own.insert(Cmd::Info.name(), "i".into());
+            own.insert(Cmd::Settings.name(), "f2".into());
+        });
+        let place = |wanted: Cmd| {
+            in_use()
+                .into_iter()
+                .find(|(_, cmd, _)| *cmd == wanted)
+                .map(|(.., place)| place)
+        };
+        assert_eq!(place(Cmd::Info), Some(Where::Picture));
+        assert_eq!(place(Cmd::Settings), Some(Where::Window));
+        OWN.with_borrow_mut(BTreeMap::clear);
     }
 
     #[test]

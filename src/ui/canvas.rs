@@ -485,7 +485,11 @@ impl Workbench {
                 };
                 self.film.paint(&mask, look, &viewport, view, p, window);
             }
-            let marks = [(&self.marks.keep, true), (&self.marks.remove, false)];
+            let marks = [
+                (&self.marks.keep, true),
+                (&self.marks.remove, false),
+                (&self.erasing, false),
+            ];
             for (film, (mask, keep)) in self.mark_films.iter_mut().zip(marks) {
                 match mask {
                     Some(mask) => {
@@ -645,7 +649,7 @@ impl Workbench {
                 PathBuilder::fill(),
                 shape.fill.filter(|_| shape.is_closed()),
             ),
-            (PathBuilder::stroke(px(wide.max(1.) as f32)), shape.outline),
+            (PathBuilder::stroke(px(wide.max(1.) as f32)), shape.stroke()),
         ];
         for (mut builder, colour) in paints {
             let Some(colour) = colour else {
@@ -759,6 +763,12 @@ impl Workbench {
     }
 
     // The mouse
+
+    /// Whether another button may take hold of the picture: a second button
+    /// pressed during a drag must not replace it.
+    fn is_hand_free(&self) -> bool {
+        self.drag.is_none() && self.dialog.is_none() && self.document().is_some()
+    }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
@@ -1034,11 +1044,7 @@ impl Workbench {
             }
             Drag::Align(last) => {
                 let (dx, dy) = moved(last);
-                let zoom = self.viewport.zoom();
-                if let Some(compare) = &mut self.compare {
-                    compare.offset.0 += dx / zoom;
-                    compare.offset.1 += dy / zoom;
-                }
+                self.align((dx, dy), window, cx);
                 self.drag = Some(Drag::Align(position));
             }
             // Shift pressed to add to a selection doesn't square the new one.
@@ -1085,6 +1091,7 @@ impl Workbench {
                         right,
                         bottom,
                     });
+                    self.show_frame_size();
                 }
             }
             Drag::Crop { grip, held } => {
@@ -1102,6 +1109,7 @@ impl Workbench {
                     frame.drag(grip, at, held, picture, ratio);
                     self.crop_exact = false;
                 }
+                self.show_frame_size();
             }
             Drag::Slider(id) => self.slide(id, position, window, cx),
             Drag::Curve(index) => self.bend(index, position),
@@ -1150,6 +1158,17 @@ impl Workbench {
         self.compare.is_none()
             && self.slideshow.is_none()
             && !matches!(self.outline, Some(Outline::Corners(..)))
+    }
+
+    /// The viewer's status bar shows the crop frame's size while it is drawn
+    /// (spec 2.2); the keys that go on come once it is let go.
+    fn show_frame_size(&mut self) {
+        if !self.editor
+            && let (Some(frame), Some(size)) = (self.crop, self.picture_size())
+        {
+            let (.., width, height) = self.on_blocks(frame.pixels(size));
+            self.notice = Some(format!("{width} x {height} px").into());
+        }
     }
 
     /// The crop frame of the viewer stays as it was left. Its size stands in the
@@ -1370,16 +1389,17 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.drag = Some(Drag::Pan(event.position));
-                    cx.notify();
+                    if this.is_hand_free() {
+                        this.drag = Some(Drag::Pan(event.position));
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    let free = this.drag.is_none() && this.dialog.is_none();
-                    if free && this.document().is_some() {
+                    if this.is_hand_free() {
                         this.drag = Some(Drag::Press(event.position));
                     }
                 }),
@@ -1440,7 +1460,22 @@ impl Workbench {
         if self.document().is_none() || self.dialog.is_some() {
             return;
         }
-        let groups: &[&[Cmd]] = match (self.selection().is_some(), self.editor) {
+        let mut menu = NativeMenu::new();
+        for (index, group) in self.menu_groups().iter().enumerate() {
+            if index > 0 {
+                menu = menu.separator();
+            }
+            for cmd in *group {
+                menu = menu.menu(cmd.label(), Box::new(Run(*cmd)));
+            }
+        }
+        menu.show(window.mouse_position(), window, cx);
+    }
+
+    /// The commands of that menu. It starts with Crop while there is a
+    /// selection or a crop frame, in both modes (spec 2.2).
+    pub(super) fn menu_groups(&self) -> &'static [&'static [Cmd]] {
+        match (self.selection().is_some(), self.editor) {
             (true, true) => &[
                 &[Cmd::Crop, Cmd::Cut, Cmd::Copy, Cmd::Paste],
                 &[Cmd::Deselect, Cmd::InvertSelection, Cmd::Feather],
@@ -1456,23 +1491,19 @@ impl Workbench {
                 &[Cmd::ZoomFit, Cmd::ZoomActual, Cmd::FullScreen],
                 &[Cmd::SaveAs, Cmd::Info, Cmd::Editor],
             ],
+            (false, true) if self.crop.is_some() => &[
+                &[Cmd::Crop, Cmd::Copy, Cmd::Paste],
+                &[Cmd::RotateLeft, Cmd::RotateRight, Cmd::FlipHorizontal],
+                &[Cmd::ZoomFit, Cmd::ZoomActual, Cmd::FullScreen],
+                &[Cmd::SaveAs, Cmd::Info, Cmd::Editor],
+            ],
             (false, _) => &[
                 &[Cmd::Copy, Cmd::Paste],
                 &[Cmd::RotateLeft, Cmd::RotateRight, Cmd::FlipHorizontal],
                 &[Cmd::ZoomFit, Cmd::ZoomActual, Cmd::FullScreen],
                 &[Cmd::SaveAs, Cmd::Info, Cmd::Editor],
             ],
-        };
-        let mut menu = NativeMenu::new();
-        for (index, group) in groups.iter().enumerate() {
-            if index > 0 {
-                menu = menu.separator();
-            }
-            for cmd in *group {
-                menu = menu.menu(cmd.label(), Box::new(Run(*cmd)));
-            }
         }
-        menu.show(window.mouse_position(), window, cx);
     }
 
     /// The middle of an empty window: what it is waiting for, or what went

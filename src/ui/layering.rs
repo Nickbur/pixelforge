@@ -34,7 +34,7 @@ pub(super) const NAME: &str = "layer.name";
 pub(super) const ONE_LAYER: &str =
     "Only a still picture has layers: save this frame as a picture first";
 
-const HOW_TO_CHOOSE: &str = if cfg!(target_os = "macos") {
+pub(super) const HOW_TO_CHOOSE: &str = if cfg!(target_os = "macos") {
     "Select the layers to merge first: Cmd+click adds one, Shift+click all up to it"
 } else {
     "Select the layers to merge first: Ctrl+click adds one, Shift+click all up to it"
@@ -310,6 +310,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The other button reaches a row while a stroke goes on.
+        self.let_go(window, cx);
         self.take_name(window, cx);
         // What is lifted can become a layer of its own and move others up.
         self.settle_lifted(window, cx);

@@ -274,8 +274,13 @@ pub fn make(order: &Order, job: &Job) -> Result<Made, Failure> {
         )));
     }
     if let Some(bytes) = kept(order) {
-        let bytes = order
-            .details
+        // The blocks are the file's own, still in its colours: a CMYK or grey
+        // profile, which the picture on the screen no longer needs, stays theirs.
+        let details = Details {
+            icc: Details::read(&bytes).icc,
+            ..order.details.clone()
+        };
+        let bytes = details
             .write(bytes, (width, height))
             .ok_or_else(|| told("The file's own data can't be read: save it as another file"))?;
         return Ok(Made {
@@ -286,8 +291,14 @@ pub fn make(order: &Order, job: &Job) -> Result<Made, Failure> {
     }
     if format == Format::Psd {
         job.step(0.1)?;
+        let bytes = psd_layers::write(&order.picture, &order.details.fitted((width, height)));
+        if bytes.len() > psd_layers::MOST_BYTES {
+            return Err(told(
+                "A PSD file holds at most 2 GB, and these layers need more: merge or delete some of them",
+            ));
+        }
         return Ok(Made {
-            bytes: psd_layers::write(&order.picture, &order.details),
+            bytes,
             lossless: false,
             flattened: false,
         });
@@ -309,7 +320,7 @@ pub fn make(order: &Order, job: &Job) -> Result<Made, Failure> {
     let bytes = encode(&pixels, &order.options, job)?;
     job.step(0.9)?;
     let bytes = match format {
-        Format::Tiff => with_tags(&bytes, &details),
+        Format::Tiff => with_tags(&bytes, &details.fitted((width, height))),
         _ if takes_profile => details.write(bytes, (width, height)).ok_or_else(|| {
             told("The details don't fit into the file: switch off Keep EXIF, IPTC and XMP")
         })?,
@@ -850,6 +861,65 @@ mod tests {
         assert!(!make(&asked, &Job::default()).unwrap().lossless);
         std::fs::write(&path, b"another file").unwrap();
         assert!(!make(&turned, &Job::default()).unwrap().lossless);
+    }
+
+    #[test]
+    fn a_photo_turned_at_opening_is_saved_upright() {
+        use super::super::details::orientation;
+        use super::tags::{Change, Place, Value};
+        // A phone's portrait: the camera's tag says to turn it, and opening
+        // did so already.
+        let exif = tags::edit(
+            &[],
+            &[Change {
+                place: Place::Main,
+                tag: 0x0112,
+                value: Some(Value::Short(6)),
+            }],
+            false,
+        );
+        let upright = |options: Options| Order {
+            details: Details {
+                exif: Some(exif.clone()),
+                ..Details::default()
+            },
+            ..order(coordinates(30, 40), options)
+        };
+        let tiff = bytes(&upright(Options::Tiff(Packing::Deflate)));
+        let read = Details::read(&tiff).exif.unwrap();
+        assert_eq!(orientation(&read), Some(1), "TIFF");
+        let psd = bytes(&upright(Options::Psd));
+        let read = super::super::psd::decode(&psd, u64::MAX).unwrap();
+        assert_eq!(orientation(&read.details.exif.unwrap()), Some(1), "PSD");
+    }
+
+    #[test]
+    fn a_jpeg_only_turned_keeps_its_own_profile() {
+        let folder = Folder::new("kept-profile");
+        let path = folder.0.join("a.jpg");
+        let picture = coordinates(64, 48);
+        // A grey or CMYK profile is gone from the picture once it is shown,
+        // but the blocks that are kept are still in the file's own colours.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let with_profile = Order {
+            details: Details {
+                icc: Some(Arc::new(icc.clone())),
+                ..Details::default()
+            },
+            ..order(picture.clone(), jpeg(false))
+        };
+        std::fs::write(&path, bytes(&with_profile)).unwrap();
+        let turned = Order {
+            source: Some(Source {
+                stamp: Stamp::of(&path).unwrap(),
+                path: path.clone(),
+                turns: vec![Turn::Left],
+            }),
+            ..order(picture, jpeg(true))
+        };
+        let made = make(&turned, &Job::default()).unwrap();
+        assert!(made.lossless);
+        assert_eq!(Details::read(&made.bytes).icc.as_deref(), Some(&icc));
     }
 
     #[test]

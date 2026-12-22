@@ -59,6 +59,10 @@ enum Target {
         sheet: RgbaImage,
         keep: bool,
     },
+    /// What the AI eraser is to fill.
+    Eraser {
+        sheet: RgbaImage,
+    },
 }
 
 /// A press that moves less than this, in window pixels, is a click.
@@ -169,17 +173,22 @@ impl Workbench {
         })
     }
 
-    /// Which marks the brush of the AI tools paints: those to keep, or those to
-    /// remove. `None` for every other brush.
-    fn marks_side(&self) -> Option<bool> {
-        match self.tool {
-            ToolId::Cutout => Some(self.values.index("cutout.brush") == 0),
-            ToolId::Retouch => Some(false),
-            _ => None,
+    /// The brush of the AI eraser was lifted, or only pressed.
+    fn end_eraser(
+        &mut self,
+        at: (f64, f64),
+        moved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        match self.erasing.take() {
+            Some(cover) if moved => self.fill_hole(cover, window, cx),
+            _ => self.fix_eye_at(at, window, cx),
         }
     }
 
-    /// The brush of an AI tool was lifted, or only pressed.
+    /// The brush of the Cut out tool was lifted, or only pressed.
     fn end_marks(
         &mut self,
         at: (f64, f64),
@@ -188,14 +197,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
-        if self.tool == ToolId::Retouch {
-            let cover = self.marks.remove.take();
-            match cover {
-                Some(cover) if moved => self.fill_hole(cover, window, cx),
-                _ => self.fix_eye_at(at, window, cx),
-            }
-            return;
-        }
         if !moved && self.values.index("cutout.what") == 1 {
             self.marks = Marks::default();
             let how = self.combine(window.modifiers());
@@ -215,6 +216,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A stroke whose drag was taken away is finished before the next one.
+        self.end_stroke(window, cx);
         let (Some((label, mut brush, pressure)), Some(size)) = (self.brush(), self.picture_size())
         else {
             return;
@@ -226,7 +229,14 @@ impl Workbench {
         if self.values.on("brush.tail") && super::pen::is_eraser() {
             brush.paint = Paint::Clear;
         }
-        let target = if let Some(keep) = self.marks_side() {
+        let target = if self.tool == ToolId::Retouch {
+            brush.paint = Paint::Colour(Rgba([255; 4]));
+            let mask = Mask::empty(size.0, size.1);
+            let sheet = mask.to_picture();
+            self.erasing = Some(Arc::new(mask));
+            Target::Eraser { sheet }
+        } else if self.tool == ToolId::Cutout {
+            let keep = self.values.index("cutout.brush") == 0;
             brush.paint = Paint::Colour(Rgba([255; 4]));
             let mask = self.marks.side(keep).clone();
             let mask = mask.unwrap_or_else(|| Arc::new(Mask::empty(size.0, size.1)));
@@ -260,6 +270,7 @@ impl Workbench {
             }
             Target::Layer(document.stack().layer().source.clone())
         };
+        self.stop_playing();
         self.stroke = Some(Painting {
             label,
             stroke: Stroke::new(brush, pressure, size),
@@ -298,6 +309,7 @@ impl Workbench {
             Target::Layer(_) => (None, &mut document.selection),
             Target::Selection { sheet, .. } => (Some(sheet), &mut document.selection),
             Target::Marks { sheet, keep } => (Some(sheet), self.marks.side(*keep)),
+            Target::Eraser { sheet } => (Some(sheet), &mut self.erasing),
         };
         if let Some(sheet) = sheet {
             if let Some(area) = painting.stroke.go(touch, sheet, None)
@@ -326,6 +338,9 @@ impl Workbench {
         let source = match painting.target {
             Target::Marks { .. } => {
                 return self.end_marks(painting.from, painting.moved, window, cx);
+            }
+            Target::Eraser { .. } => {
+                return self.end_eraser(painting.from, painting.moved, window, cx);
             }
             Target::Selection { before, .. } => {
                 if let Some(document) = self.document_mut() {
@@ -617,7 +632,11 @@ impl Workbench {
             return;
         }
         self.settle_lifted(window, cx);
-        if self.is_busy(cx) || self.take_up_text(at, window, cx) {
+        if self.is_busy(cx) {
+            return;
+        }
+        self.stop_playing();
+        if self.take_up_text(at, window, cx) {
             return;
         }
         self.text_at = Some(at);
@@ -719,6 +738,8 @@ impl Workbench {
             return;
         };
         let text = self.text(cx);
+        // The words come to lie on the frame on the screen.
+        self.stop_playing();
         match (text.draw(at), &mut self.lifted) {
             (Some((corner, pixels)), lifted) => {
                 let floating = Floating::at_corner(pixels, (corner.0 as f64, corner.1 as f64));
@@ -789,6 +810,7 @@ impl Workbench {
         hole: Option<(Area, RgbaImage, Option<Source>)>,
         cx: &mut Context<Self>,
     ) {
+        self.stop_playing();
         self.lifted = Some(Lifted {
             from: Some(floating.clone()),
             floating,
@@ -1091,6 +1113,11 @@ impl Workbench {
     }
 
     pub(super) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Put down while work runs, the pasted layer would become the active one
+        // and take what that work writes.
+        if self.is_busy(cx) {
+            return;
+        }
         self.settle_lifted(window, cx);
         let Some(layered) = self.document().map(super::Document::takes_layers) else {
             return;
@@ -1134,6 +1161,7 @@ impl Workbench {
         self.panel_open = true;
         self.values.set("move.what", Value::Index(0));
         self.prepare_crop();
+        self.stop_playing();
         self.lifted = Some(Lifted {
             floating: Floating::at_corner(pixels, corner),
             seat: if layered { Seat::Above } else { Seat::With },

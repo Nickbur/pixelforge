@@ -32,9 +32,7 @@ node scripts/get-runtime.mjs
 This gets 1.2 GB once, 1.4 GB on Windows: the AI models into `models/` and the native libraries into `native/`.
 `runtime.json` lists every file with its SHA-256. The models and the libraries for HEIC, AVIF, raw files and JPEG XL come
 from two releases of this repository, `models-1` and `native-1`, and ONNX Runtime from Microsoft. On Windows that is its
-build with DirectML, which runs the models on the graphics card, and DirectML itself, both from NuGet. While the
-repository is private, the script needs GitHub's own program, signed in: `winget install GitHub.cli` or
-`brew install gh`, then `gh auth login`.
+build with DirectML, which runs the models on the graphics card, and DirectML itself, both from NuGet.
 
 `build.rs` places them next to the binary. Pixelforge opens each library when it needs it; without them it builds and
 runs, and says which one a file would need.
