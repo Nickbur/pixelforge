@@ -362,7 +362,7 @@ impl Details {
 
     /// The blocks for a picture of this size, turned upright already (spec
     /// MD-04).
-    fn fitted(&self, size: (u32, u32)) -> Details {
+    pub fn fitted(&self, size: (u32, u32)) -> Details {
         let mut out = self.clone();
         let resolution = self.dpi.map(rational);
         let Some(block) = &self.exif else {
@@ -453,11 +453,17 @@ impl Details {
                 .first()
                 .is_some_and(|segment| segment.marker() == markers::APP0),
         );
+        let fits = |exif: &Vec<u8>| exif.len() + EXIF_HEAD.len() <= SEGMENT;
         let exif = self.exif.map(|exif| {
-            let exif = if exif.len() + EXIF_HEAD.len() > SEGMENT {
-                tags::compact(&exif).unwrap_or_default()
-            } else {
+            let exif = if fits(&exif) {
                 exif
+            } else {
+                // The thumbnail goes first, then the camera's private notes,
+                // so the author, the dates and the place stay.
+                tags::compact(&exif)
+                    .filter(fits)
+                    .or_else(|| tags::compact_small(&exif))
+                    .unwrap_or_default()
             };
             (markers::APP1, [EXIF_HEAD, &exif].concat())
         });
@@ -470,7 +476,14 @@ impl Details {
         };
         let iptc = iptc.map(|segment| (markers::APP13, segment));
         let new = [exif, xmp, iptc].into_iter().flatten();
-        for (index, (marker, data)) in new.filter(|(_, data)| data.len() <= SEGMENT).enumerate() {
+        let fitting = new.filter(|(_, data)| {
+            let fits = data.len() <= SEGMENT;
+            if !fits {
+                log::warn!("a block of {} bytes doesn't fit into a JPEG", data.len());
+            }
+            fits
+        });
+        for (index, (marker, data)) in fitting.enumerate() {
             let segment = JpegSegment::new_with_contents(marker, data.into());
             jpeg.segments_mut().insert(at + index, segment);
         }
@@ -595,6 +608,35 @@ mod tests {
             ..read.clone()
         };
         assert_eq!(&read, expected);
+    }
+
+    #[test]
+    fn a_camera_s_long_notes_give_way_so_the_rest_fits_into_a_jpeg() {
+        let folder = Folder::new("long-notes");
+        let exif = tags::edit(
+            &[],
+            &[
+                Change {
+                    place: Place::Main,
+                    tag: 0x013B,
+                    value: Some(Value::Text("Olena Koval".into())),
+                },
+                Change {
+                    place: Place::Exif,
+                    tag: 0x927C,
+                    value: Some(Value::Undefined(vec![7; 70_000])),
+                },
+            ],
+            false,
+        );
+        let details = Details {
+            exif: Some(exif),
+            ..Details::default()
+        };
+        let written = details.write(file(&folder, "a.jpg"), (20, 10)).unwrap();
+        let kept = Details::read(&written).exif.unwrap();
+        assert_eq!(tags::main_tag(&kept, 0x013B).unwrap(), b"Olena Koval\0");
+        assert!(kept.len() < 1000, "{}", kept.len());
     }
 
     #[test]

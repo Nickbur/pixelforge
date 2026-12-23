@@ -158,7 +158,7 @@ impl Workbench {
             let Some(path) = place.await else {
                 return;
             };
-            let path = path.with_extension("gpl");
+            let path = super::files::ending_in(path, "gpl");
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             let text = palette::write(&name, &colours);
             let written = encode::write(&path, text.as_bytes());

@@ -20,6 +20,8 @@ use gpui_kit::*;
 const MENU_HEIGHT: f32 = 26.;
 const TOOLBAR_HEIGHT: f32 = 40.;
 const STATUS_HEIGHT: f32 = 24.;
+/// The whole of a long message of the status bar wraps at this width.
+const NOTICE_WIDTH: f32 = 420.;
 pub(super) const BUTTON: f32 = 32.;
 const TOOL: f32 = 28.;
 /// The colour wells under the tools, with a little air above them.
@@ -637,11 +639,25 @@ impl Workbench {
                 .children(self.queue_view(cx));
         }
         if let Some(notice) = &self.notice {
+            // A long file name can push the advice off the line.
+            let whole = notice.clone();
             bar = bar.child(
                 div()
+                    .id("notice")
+                    .debug_selector(|| "notice".to_string())
                     .min_w_0()
                     .truncate()
                     .text_color(hsla(p.text))
+                    .tooltip(move |window, cx| {
+                        let whole = whole.clone();
+                        Tooltip::element(move |_, _| {
+                            div()
+                                .debug_selector(|| "whole-notice".to_string())
+                                .child(whole.clone())
+                        })
+                        .max_w(px(NOTICE_WIDTH))
+                        .build(window, cx)
+                    })
                     .child(notice.clone()),
             );
         } else if self.task.is_none()
@@ -874,6 +890,19 @@ fn drag_tracker(workbench: Entity<Workbench>) -> impl IntoElement {
 }
 
 impl Workbench {
+    /// A command or another picture comes while the mouse holds something: it
+    /// ends first, as when the button comes up, so that nothing goes on with a
+    /// place on a picture or in a list that is about to change.
+    pub(super) fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.drag {
+            // The menu answers a click, and this is none.
+            Some(Drag::Press(_)) => self.drag = None,
+            _ => self.end_drag(window, cx),
+        }
+        // Another button pressed meanwhile takes the drag and leaves the stroke.
+        self.end_stroke(window, cx);
+    }
+
     fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag.take() {
             match drag {

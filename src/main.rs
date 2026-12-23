@@ -135,10 +135,11 @@ fn main() -> Result<()> {
                     return;
                 }
             };
+            let gone = Rc::new(Cell::new(false));
+            let closed = gone.clone();
+            cx.update(|cx| cx.on_window_closed(move |_, _| closed.set(true)).detach());
             let may_quit = {
-                let gone = Rc::new(Cell::new(false));
-                let closed = gone.clone();
-                cx.update(|cx| cx.on_window_closed(move |_, _| closed.set(true)).detach());
+                let gone = gone.clone();
                 let (cx, workbench) = (cx.clone(), workbench.clone());
                 move || {
                     let may = window.update(&mut cx.clone(), |_, window, cx| {
@@ -180,19 +181,30 @@ fn main() -> Result<()> {
                     let _ = show(path, cx);
                 }
             }
+            // What came while a menu of the system held the window waits for
+            // the next look; only a window that is gone ends the looking.
+            let mut held_cmd = None;
+            let mut held_wish = None;
             loop {
                 let quit = quit::take().then_some(ui::command::Cmd::Close);
-                if let Some(cmd) = quit.or_else(ui::media::take) {
-                    let _ = window.update(cx, |_, window, cx| {
+                if let Some(cmd) = held_cmd.take().or(quit).or_else(ui::media::take) {
+                    let ran = window.update(cx, |_, window, cx| {
                         workbench.update(cx, |workbench, cx| workbench.run(cmd, window, cx));
                     });
+                    if ran.is_err() {
+                        held_cmd = Some(cmd);
+                    }
                 }
                 let event = dropped.lock().expect("no panic holds the lock").take();
-                if let Some(path) = event {
-                    let _ = show(path, cx);
+                if let Some(path) = event
+                    && show(path.clone(), cx).is_err()
+                {
+                    // A newer one that came meanwhile goes first.
+                    let mut dropped = dropped.lock().expect("no panic holds the lock");
+                    dropped.get_or_insert(path);
                 }
-                if let Some(wish) = instance::take(&data_dir) {
-                    let shown = match wish {
+                if let Some(wish) = held_wish.take().or_else(|| instance::take(&data_dir)) {
+                    let shown = match wish.clone() {
                         Wish::Open(mut files) if !files.is_empty() => {
                             show(files.swap_remove(0), cx)
                         }
@@ -207,8 +219,11 @@ fn main() -> Result<()> {
                         _ => window.update(cx, |_, window, _| window.activate_window()),
                     };
                     if shown.is_err() {
-                        return;
+                        held_wish = Some(wish);
                     }
+                }
+                if gone.get() {
+                    return;
                 }
                 cx.background_executor().timer(LOOK).await;
             }

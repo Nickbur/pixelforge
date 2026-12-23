@@ -251,14 +251,15 @@ fn session(model: Model, graphics: bool) -> Result<Arc<Mutex<Session>>, Refusal>
     Ok(session)
 }
 
-/// Let go of the models in memory. The graphics card gets another chance with
-/// those it refused.
+/// Let go of the models in memory and of what they last saw. The graphics card
+/// gets another chance with those it refused.
 pub fn unload() {
     LOADED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
     refused().clear();
+    cutout::forget();
 }
 
 /// Numbers for a model, or from one.

@@ -1,7 +1,7 @@
 //! Undo and redo (spec PT-11, CQ-04). A brush stroke keeps only the rectangle
 //! it changed, a resize the whole picture. Everything kept stays inside a
 //! memory budget: past it the oldest steps move to a scratch folder, or are
-//! let go when the user wants no scratch files.
+//! let go when the user wants no scratch files or the disk can't take them.
 
 use super::Area;
 use super::layers::{Layer, Look, Stack};
@@ -11,7 +11,7 @@ use crate::picture::lossless::Turn;
 use image::RgbaImage;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What a step puts back.
@@ -131,8 +131,11 @@ enum Kept {
 struct Step {
     label: &'static str,
     kept: Arc<Mutex<Kept>>,
-    /// What it takes in memory; a step on the disk counts as nothing.
+    /// What its pixels weigh.
     bytes: u64,
+    /// On the disk or on the way there, so its weight no longer counts. The
+    /// thread writing it takes that back when the disk can't take the step.
+    leaving: Arc<AtomicBool>,
     /// The selection before the step, when the step changed it.
     selection: Option<Option<Arc<Mask>>>,
     /// The file differs by this step; a selection is not part of it.
@@ -147,6 +150,23 @@ pub struct State<'a> {
     pub selection: &'a mut Option<Arc<Mask>>,
 }
 
+/// What the threads writing steps out report back.
+#[derive(Default)]
+struct Writes {
+    /// A write failed and the budget has not been held for it yet.
+    refused: AtomicBool,
+    /// The last write to end was a failure, so a move to the disk is nothing
+    /// to promise.
+    failing: AtomicBool,
+}
+
+const UNREAD_BEHIND: &str = "Couldn't read the older steps back from the disk: they are gone. \
+                             The picture stays as it is.";
+const UNREAD_AHEAD: &str = "Couldn't read the steps ahead back from the disk: they are gone. \
+                            The picture stays as it is.";
+const UNWRITTEN: &str = "The disk can't take more undo steps: the oldest were dropped. \
+                         Free some space to keep more.";
+
 pub struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -157,6 +177,9 @@ pub struct History {
     scratch: Option<PathBuf>,
     /// A step left the memory since the window last asked.
     overflowed: bool,
+    writes: Arc<Writes>,
+    /// Steps given up because the disk failed, not yet told to the user.
+    loss: Option<&'static str>,
 }
 
 impl History {
@@ -169,6 +192,8 @@ impl History {
             budget,
             scratch,
             overflowed: false,
+            writes: Arc::default(),
+            loss: None,
         }
     }
 
@@ -200,6 +225,7 @@ impl History {
             in_file: !matches!(before, Change::Nothing),
             turn: None,
             bytes: before.bytes(),
+            leaving: Arc::default(),
             kept: Arc::new(Mutex::new(Kept::Memory(before))),
             selection,
         });
@@ -208,7 +234,15 @@ impl History {
 
     pub fn undo(&mut self, state: State) -> Option<(&'static str, Redraw)> {
         let step = self.undo.pop_back()?;
-        let (step, redraw) = swap(step, state)?;
+        let Some((step, redraw)) = swap(step, state) else {
+            // The steps before it start from a state that can't be had now.
+            self.undo.clear();
+            if self.unsaved.is_some_and(|steps| steps > 0) {
+                self.unsaved = None;
+            }
+            self.loss = Some(UNREAD_BEHIND);
+            return None;
+        };
         if redraw != Redraw::Selection {
             self.unsaved = self.unsaved.map(|steps| steps - 1);
         }
@@ -220,7 +254,14 @@ impl History {
 
     pub fn redo(&mut self, state: State) -> Option<(&'static str, Redraw)> {
         let step = self.redo.pop()?;
-        let (step, redraw) = swap(step, state)?;
+        let Some((step, redraw)) = swap(step, state) else {
+            self.redo.clear();
+            if self.unsaved.is_some_and(|steps| steps < 0) {
+                self.unsaved = None;
+            }
+            self.loss = Some(UNREAD_AHEAD);
+            return None;
+        };
         if redraw != Redraw::Selection {
             self.unsaved = self.unsaved.map(|steps| steps + 1);
         }
@@ -293,22 +334,35 @@ impl History {
         std::mem::take(&mut self.overflowed)
     }
 
+    /// What the disk made the history give up since the last call, in words for
+    /// the user, to say it once.
+    pub fn take_loss(&mut self) -> Option<&'static str> {
+        self.loss.take()
+    }
+
     fn in_memory(&self) -> u64 {
         let steps = self.undo.iter().chain(&self.redo);
-        steps.map(|step| step.bytes).sum()
+        let held = steps.filter(|step| !step.leaving.load(Ordering::Acquire));
+        held.map(|step| step.bytes).sum()
     }
 
     /// After a new step the oldest ones make room; the newest always stays, or
     /// the change just made could not be taken back.
     fn hold_budget(&mut self) {
-        if self.scratch.is_some() {
-            self.overflowed |= self.spill_far();
+        let refused = self.writes.refused.swap(false, Ordering::Acquire) && self.scratch.is_some();
+        if self.scratch.is_some() && !refused {
+            let spilled = self.spill_far();
+            self.overflowed |= spilled && !self.writes.failing.load(Ordering::Acquire);
             return;
         }
         // Steps before a lost one can't be reached either.
         while self.in_memory() > self.budget && self.undo.len() > 1 {
-            self.overflowed = true;
             self.undo.pop_front();
+            if refused {
+                self.loss = Some(UNWRITTEN);
+            } else {
+                self.overflowed = true;
+            }
         }
     }
 
@@ -333,9 +387,9 @@ impl History {
                 last += 1;
                 &mut self.redo[last - 1]
             };
-            if step.bytes > 0 {
-                step.bytes = 0;
-                spill(step.kept.clone(), folder.clone());
+            if step.bytes > 0 && !step.leaving.swap(true, Ordering::AcqRel) {
+                let (kept, leaving) = (step.kept.clone(), step.leaving.clone());
+                spill(kept, leaving, self.writes.clone(), folder.clone());
                 spilled = true;
             }
         }
@@ -412,11 +466,15 @@ fn swap(step: Step, state: State) -> Option<(Step, Redraw)> {
             )
         }
         Change::Order { from, to } => {
-            state.frames.first_mut()?.carry(from, to);
+            let stack = state.frames.first_mut()?;
+            stack.carry(from, to);
+            stack.set_active(to);
             (Change::Order { from: to, to: from }, Redraw::Layers)
         }
         Change::Look { layer, look } => {
-            let look = state.frames.first_mut()?.swap_look(layer, look);
+            let stack = state.frames.first_mut()?;
+            stack.set_active(layer);
+            let look = stack.swap_look(layer, look);
             (Change::Look { layer, look }, Redraw::Layers)
         }
         Change::Nothing => (Change::Nothing, Redraw::Selection),
@@ -430,6 +488,7 @@ fn swap(step: Step, state: State) -> Option<(Step, Redraw)> {
             in_file: step.in_file,
             turn: step.turn,
             bytes: other.bytes(),
+            leaving: Arc::default(),
             kept: Arc::new(Mutex::new(Kept::Memory(other))),
             selection,
         },
@@ -439,7 +498,7 @@ fn swap(step: Step, state: State) -> Option<(Step, Redraw)> {
 
 /// Write a step out on a thread of its own: a large picture takes a while,
 /// and until it is written the step stays usable in memory.
-fn spill(kept: Arc<Mutex<Kept>>, folder: PathBuf) {
+fn spill(kept: Arc<Mutex<Kept>>, leaving: Arc<AtomicBool>, writes: Arc<Writes>, folder: PathBuf) {
     std::thread::spawn(move || {
         let packed = match &*lock(&kept) {
             Kept::Memory(change) => Packed::of(change),
@@ -450,13 +509,20 @@ fn spill(kept: Arc<Mutex<Kept>>, folder: PathBuf) {
         };
         match ScratchFile::write(&folder, packed) {
             Ok(file) => {
+                writes.failing.store(false, Ordering::Release);
                 let mut kept = lock(&kept);
                 // Undo may have taken the step meanwhile; the file then goes.
                 if matches!(*kept, Kept::Memory(_)) {
                     *kept = Kept::Disk(file);
                 }
             }
-            Err(e) => log::error!("cannot write an undo step to the disk: {e}"),
+            Err(e) => {
+                log::error!("cannot write an undo step to the disk: {e}");
+                // It is still in memory, and counts there again.
+                leaving.store(false, Ordering::Release);
+                writes.failing.store(true, Ordering::Release);
+                writes.refused.store(true, Ordering::Release);
+            }
         }
     });
 }
@@ -617,6 +683,7 @@ mod tests {
     use crate::engine::original::Original;
     use crate::testing::{Folder, coordinates};
     use image::Rgba;
+    use std::time::{Duration, Instant};
 
     fn frame(side: u32) -> Stack {
         Stack::of(Arc::new(coordinates(side, side)), false)
@@ -1012,6 +1079,139 @@ mod tests {
         assert_eq!(picture.names(), ["Background", "One"]);
         assert!(picture.frames[0].flat() == seen);
         assert_eq!(picture.frames[0].active(), 1);
+    }
+
+    fn wait_until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "the writing never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn on_disk(step: &Step) -> bool {
+        matches!(*lock(&step.kept), Kept::Disk(_))
+    }
+
+    /// Delete the file of a step that waits on the disk, behind its back.
+    fn lose(step: &Step) {
+        let Kept::Disk(file) = &*lock(&step.kept) else {
+            panic!("the step is in memory");
+        };
+        std::fs::remove_file(&file.path).unwrap();
+    }
+
+    #[test]
+    fn a_step_that_can_t_be_read_back_ends_the_way_behind() {
+        let folder = Folder::new("scratch-lost-behind");
+        let mut picture = Picture::new(32);
+        let mut history = History::new(64, Some(folder.0.clone()));
+        for step in 0..4 {
+            picture.paint(&mut history, step * 4, 100);
+        }
+        wait_until(|| history.undo.iter().take(3).all(on_disk));
+        lose(&history.undo[2]);
+        history.undo(picture.state()).unwrap();
+        let before = picture.frames[0].flat();
+
+        assert_eq!(history.undo(picture.state()), None);
+        assert!(picture.frames[0].flat() == before);
+        assert!(!history.can_undo() && history.can_redo() && history.is_changed());
+        assert_eq!(history.take_loss(), Some(UNREAD_BEHIND));
+        assert_eq!(history.take_loss(), None);
+        // The steps beyond take their files with them.
+        folder.wait_for(0);
+        history.redo(picture.state()).unwrap();
+        assert_eq!(picture.at(12), 100);
+        assert!(history.is_changed(), "the file is out of reach");
+    }
+
+    #[test]
+    fn a_step_that_can_t_be_read_back_ends_the_way_ahead() {
+        let folder = Folder::new("scratch-lost-ahead");
+        let mut picture = Picture::new(32);
+        let mut history = History::new(64, Some(folder.0.clone()));
+        for step in 0..4 {
+            picture.paint(&mut history, step * 4, 100);
+        }
+        history.saved();
+        for _ in 0..4 {
+            wait_until(|| history.undo.iter().rev().skip(1).all(on_disk));
+            history.undo(picture.state()).unwrap();
+        }
+        wait_until(|| history.redo.iter().take(3).all(on_disk));
+        lose(&history.redo[2]);
+        history.redo(picture.state()).unwrap();
+
+        assert_eq!(history.redo(picture.state()), None);
+        assert!(!history.can_redo() && history.can_undo());
+        assert_eq!(history.take_loss(), Some(UNREAD_AHEAD));
+        folder.wait_for(0);
+        history.undo(picture.state()).unwrap();
+        assert_eq!(picture.at(0), 0);
+        assert!(history.is_changed(), "the saved state was ahead");
+    }
+
+    #[test]
+    fn steps_the_disk_can_t_take_still_count_and_the_oldest_go() {
+        let folder = Folder::new("scratch-refused");
+        // A file where the folder should be: nothing can be written there.
+        let taken = folder.0.join("scratch");
+        std::fs::write(&taken, "x").unwrap();
+        let mut picture = Picture::new(32);
+        let mut history = History::new(3 * 64, Some(taken));
+        for step in 0..4 {
+            picture.paint(&mut history, step * 4, 100);
+        }
+        let refused = |history: &History| history.writes.refused.load(Ordering::Acquire);
+        wait_until(|| refused(&history) && history.in_memory() == 4 * 64);
+        history.take_overflow();
+
+        picture.paint(&mut history, 16, 100);
+        assert_eq!((history.behind().count(), history.in_memory()), (3, 3 * 64));
+        assert_eq!(history.take_loss(), Some(UNWRITTEN));
+        assert!(!history.take_overflow(), "nothing went to the disk");
+
+        // The disk gets another try, with nothing promised.
+        picture.paint(&mut history, 20, 100);
+        assert!(!history.take_overflow());
+        wait_until(|| refused(&history) && history.in_memory() == 4 * 64);
+        picture.paint(&mut history, 24, 100);
+        assert_eq!(history.behind().count(), 3);
+        for _ in 0..3 {
+            history.undo(picture.state()).unwrap();
+        }
+        assert_eq!((picture.at(12), picture.at(16)), (100, 16));
+    }
+
+    #[test]
+    fn undo_makes_the_layer_it_changed_the_active_one() {
+        let mut picture = Picture::new(16);
+        let mut history = History::new(PLENTY, None);
+        picture.add(&mut history, "One");
+        picture.add(&mut history, "Two");
+        let stack = &mut picture.frames[0];
+        let hidden = Look {
+            visible: false,
+            ..Look::named("One")
+        };
+        let look = stack.swap_look(1, hidden);
+        history.push("Hide layer", Change::Look { layer: 1, look }, None);
+        stack.set_active(0);
+        history.undo(picture.state()).unwrap();
+        assert_eq!(picture.frames[0].active(), 1);
+        picture.frames[0].set_active(2);
+        history.redo(picture.state()).unwrap();
+        assert_eq!(picture.frames[0].active(), 1);
+
+        let stack = &mut picture.frames[0];
+        stack.carry(2, 0);
+        history.push("Layer order", Change::Order { from: 0, to: 2 }, None);
+        history.undo(picture.state()).unwrap();
+        assert_eq!((picture.frames[0].active(), picture.names()[2]), (2, "Two"));
+        picture.frames[0].set_active(1);
+        history.redo(picture.state()).unwrap();
+        assert_eq!((picture.frames[0].active(), picture.names()[0]), (0, "Two"));
     }
 
     #[test]

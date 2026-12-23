@@ -23,6 +23,18 @@ pub fn pcx(file: &[u8], most: u64) -> Option<RgbaImage> {
         return None;
     }
     let total = stride * planes * height as usize;
+    // A packed pair gives at most 63 bytes of the picture, any other byte one: a
+    // head that asks for more than the file can hold is wrong, and is refused
+    // before memory is set aside for it.
+    let rest = file.len() - head.len();
+    let most_bytes = if head[2] == 1 {
+        rest / 2 * 63 + rest % 2
+    } else {
+        rest
+    };
+    if total > most_bytes {
+        return None;
+    }
     let mut data = Vec::with_capacity(total);
     let mut bytes = file[128..].iter().copied();
     while data.len() < total {
@@ -99,7 +111,8 @@ pub fn xbm(text: &str, most: u64) -> Option<RgbaImage> {
     if !fits(width, height, most) {
         return None;
     }
-    let body = &text[text.find('{')? + 1..text.rfind('}')?];
+    let (_, body) = text.split_once('{')?;
+    let (body, _) = body.rsplit_once('}')?;
     let words: Vec<u32> = body
         .split(',')
         .map(str::trim)
@@ -243,6 +256,13 @@ mod tests {
         );
 
         assert!(pcx(&colour[..130], 100).is_none(), "cut short");
+        let mut huge = head(8, 4, u16::MAX);
+        huge[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        huge.extend([0xFF, 0]);
+        assert!(
+            pcx(&huge, u64::MAX).is_none(),
+            "more than the file can hold, refused before it is reserved"
+        );
         assert!(pcx(&colour, 7).is_none(), "too large");
         assert!(pcx(b"nonsense", 100).is_none());
     }
@@ -255,6 +275,11 @@ mod tests {
         assert_eq!((level(0, 0), level(1, 0), level(9, 0)), (0, 255, 0));
         assert_eq!((level(7, 1), level(9, 1)), (0, 0));
         assert!(xbm("#define a_width 9", 100).is_none());
+        let backwards = "#define a_width 1\n#define a_height 1\n} 0x01 {";
+        assert!(
+            xbm(backwards, 100).is_none(),
+            "the braces the wrong way round"
+        );
         assert!(xbm(text, 5).is_none());
     }
 

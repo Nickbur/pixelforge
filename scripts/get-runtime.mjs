@@ -4,9 +4,6 @@
 // there already stays.
 //
 //     node scripts/get-runtime.mjs
-//
-// The models and the libraries lie in two releases of this repository. While it is private they are fetched with
-// GitHub's own program, which has to be signed in (gh auth login).
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -68,23 +65,13 @@ async function download(url, to, io) {
 }
 
 /** Download a file, check it and only then give it its name. */
-async function get({ url, release, hash, to }, io, write) {
+async function get({ url, hash, to }, io, write) {
     const name = basename(to);
     const part = `${to}.part`;
     mkdirSync(dirname(to), { recursive: true });
     write(`Downloading ${name}\n`);
     try {
-        if (!(await download(url, part, io))) {
-            if (!release) throw new Error(`${url} is gone`);
-            try {
-                const asked = ['release', 'download', release, '--repo', REPOSITORY, '--pattern', name];
-                io.exec('gh', [...asked, '--output', part, '--clobber']);
-            } catch {
-                throw new Error(
-                    `${name} of release ${release} can't be downloaded. A private repository needs gh auth login first`,
-                );
-            }
-        }
+        if (!(await download(url, part, io))) throw new Error(`${url} is gone`);
         const found = await sha256(part);
         if (found !== hash) throw new Error(`the SHA-256 of ${name} is ${found}, expected ${hash}`);
         renameSync(part, to);
@@ -99,7 +86,7 @@ async function getModels({ release, files }, root, io, write) {
     for (const [name, { sha256: hash }] of Object.entries(files)) {
         const to = join(root, 'models', name);
         if (existsSync(to) && (await sha256(to)) === hash) continue;
-        await get({ url: ofRelease(release, name), release, hash, to }, io, write);
+        await get({ url: ofRelease(release, name), hash, to }, io, write);
     }
 }
 
@@ -108,7 +95,7 @@ async function getLibraries({ release, systems }, name, root, folder, io, write)
     if (LIBRARIES.every((library) => existsSync(join(root, 'native', library, part)))) return;
     const { name: archive, sha256: hash } = systems[name];
     const to = join(folder, archive);
-    await get({ url: ofRelease(release, archive), release, hash, to }, io, write);
+    await get({ url: ofRelease(release, archive), hash, to }, io, write);
     io.exec(tarProgram(io), ['-xf', to, '-C', root]);
 }
 

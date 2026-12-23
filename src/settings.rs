@@ -139,15 +139,39 @@ impl Settings {
     /// is logged and the defaults are used.
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("cannot read {}: {e}", path.display());
-                Settings::default()
-            }),
+            Ok(text) => serde_json::from_str(&text).map_or_else(
+                |e| {
+                    log::warn!("cannot read {}: {e}", path.display());
+                    Settings::default()
+                },
+                Settings::held,
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => {
                 log::warn!("cannot read {}: {e}", path.display());
                 Settings::default()
             }
+        }
+    }
+
+    /// The numbers of a file edited by hand, held to what Settings offers: a
+    /// slideshow of -1 seconds would end the program at its first picture.
+    fn held(self) -> Settings {
+        let usual = Settings::default();
+        let held = |value: f32, (least, most): (f32, f32), usual: f32| {
+            if value.is_finite() {
+                value.clamp(least, most)
+            } else {
+                usual
+            }
+        };
+        let finite = |value: f32, usual: f32| if value.is_finite() { value } else { usual };
+        Settings {
+            slideshow_seconds: held(self.slideshow_seconds, (1., 60.), usual.slideshow_seconds),
+            grid_step: held(self.grid_step, (4., 512.), usual.grid_step),
+            panel_width: finite(self.panel_width, usual.panel_width),
+            layers_share: finite(self.layers_share, usual.layers_share),
+            ..self
         }
     }
 
@@ -201,6 +225,18 @@ mod tests {
         assert_eq!(older.appearance, Appearance::Dark);
         assert_eq!(older.slideshow_seconds, 4.);
         assert_eq!(Settings::load(&folder.0), Settings::default(), "a folder");
+        std::fs::write(
+            &path,
+            r#"{"slideshow_seconds":-1,"grid_step":0,"panel_width":1e39}"#,
+        )
+        .unwrap();
+        let edited = Settings::load(&path);
+        assert_eq!(
+            (edited.slideshow_seconds, edited.grid_step),
+            (1., 4.),
+            "numbers past the sliders' ends"
+        );
+        assert_eq!(edited.panel_width, Settings::default().panel_width);
     }
 
     #[test]

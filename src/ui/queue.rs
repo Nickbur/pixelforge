@@ -4,7 +4,6 @@
 use super::Workbench;
 use super::command::Cmd;
 use super::values::Values;
-use crate::picture::Kind;
 use gpui_kit::*;
 use image::Rgba;
 
@@ -19,7 +18,7 @@ type Start = Box<dyn FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>
 
 pub(super) struct Waiting {
     name: &'static str,
-    /// The page on the screen then, in a file with pages.
+    /// The frame or page on the screen then, when there are several.
     page: Option<usize>,
     start: Start,
 }
@@ -152,7 +151,7 @@ impl Workbench {
         while self.work.is_none()
             && let Some(next) = self.waiting.pop_front()
         {
-            self.go_to_page(next.page);
+            self.go_to_page(next.page, window, cx);
             self.start(next.name, next.start, window, cx);
         }
     }
@@ -166,21 +165,23 @@ impl Workbench {
         })
     }
 
-    // Pages
+    // Frames and pages
 
-    /// The page on the screen, in a file with pages: work for it has to come
+    /// The one on the screen, when there are several: work for it has to come
     /// back to it.
     pub(super) fn page(&self) -> Option<usize> {
         let document = self.document()?;
-        (document.picture.kind == Kind::Pages).then_some(document.frame)
+        (document.frames.len() > 1).then_some(document.frame)
     }
 
-    pub(super) fn go_to_page(&mut self, page: Option<usize>) {
-        if let Some(page) = page.filter(|page| self.page().is_some_and(|now| now != *page))
-            && let Some(document) = self.document_mut()
-        {
-            document.frame = page;
-            self.follow_frame();
+    pub(super) fn go_to_page(
+        &mut self,
+        page: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = page {
+            self.show_frame(page, window, cx);
         }
     }
 }

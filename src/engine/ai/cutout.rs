@@ -68,6 +68,11 @@ type Seen = (Arc<RgbaImage>, Vec<Tensor>);
 /// quick half of the work.
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Let go of what was seen: it holds all the pixels of a layer.
+pub(super) fn forget() {
+    *SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
 /// The object at the points.
 pub fn object(pixels: &Arc<RgbaImage>, points: &[Point], job: &Job) -> Result<Mask, Trouble> {
     let seen = SEEN
@@ -423,6 +428,15 @@ mod tests {
             .flat_map(|y| (0..200).map(move |x| (part(x, y) * 255.) as u8))
             .collect();
         (pixels, Mask::from_bytes(200, 160, data).unwrap())
+    }
+
+    #[test]
+    fn letting_the_models_go_lets_go_of_the_last_picture_too() {
+        let pixels = Arc::new(RgbaImage::new(8, 8));
+        *SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((pixels.clone(), Vec::new()));
+        crate::engine::ai::unload();
+        assert_eq!(Arc::strong_count(&pixels), 1);
     }
 
     #[test]

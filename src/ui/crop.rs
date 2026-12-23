@@ -95,20 +95,22 @@ impl CropFrame {
         match grip {
             Grip::Whole => {
                 let (width, height) = (self.width(), self.height());
-                self.left = (to.0 - held.0).clamp(0., max_x - width);
-                self.top = (to.1 - held.1).clamp(0., max_y - height);
+                // Not `clamp`: it panics when its bounds cross, and a release
+                // build ends on a panic.
+                self.left = (to.0 - held.0).min(max_x - width).max(0.);
+                self.top = (to.1 - held.1).min(max_y - height).max(0.);
                 self.right = self.left + width;
                 self.bottom = self.top + height;
             }
             Grip::Edge(x, y) => {
                 match x {
-                    -1 => self.left = to.0.clamp(0., self.right - 1.),
-                    1 => self.right = to.0.clamp(self.left + 1., max_x),
+                    -1 => self.left = to.0.min(self.right - 1.).max(0.),
+                    1 => self.right = to.0.max(self.left + 1.).min(max_x),
                     _ => {}
                 }
                 match y {
-                    -1 => self.top = to.1.clamp(0., self.bottom - 1.),
-                    1 => self.bottom = to.1.clamp(self.top + 1., max_y),
+                    -1 => self.top = to.1.min(self.bottom - 1.).max(0.),
+                    1 => self.bottom = to.1.max(self.top + 1.).min(max_y),
                     _ => {}
                 }
                 if let Some(ratio) = ratio {
@@ -120,8 +122,10 @@ impl CropFrame {
 
     /// Give the frame `ratio`, as large as fits inside it, around its middle.
     pub fn set_ratio(&mut self, ratio: f64) {
-        let width = self.width().min(self.height() * ratio);
-        let height = width / ratio;
+        let fitted = self.width().min(self.height() * ratio);
+        // A side under a pixel could not be dragged again.
+        let width = fitted.max(1.).min(self.width());
+        let height = (fitted / ratio).max(1.).min(self.height());
         let middle = self.handle((0, 0));
         *self = CropFrame {
             left: middle.0 - width / 2.,
@@ -144,17 +148,24 @@ impl CropFrame {
         } else {
             self.width()
         };
+        // Both sides keep a pixel, even where the ratio then can't be held.
         let width = wanted
             .min(room(x, self.left, self.right, max_x))
-            .min(room(y, self.top, self.bottom, max_y) * ratio);
-        let height = width / ratio;
-        let place = |side: i8, low: f64, high: f64, size: f64| match side {
-            -1 => (high - size, high),
-            1 => (low, low + size),
-            _ => ((low + high - size) / 2., (low + high + size) / 2.),
+            .min(room(y, self.top, self.bottom, max_y) * ratio)
+            .max(ratio.max(1.))
+            .min(max_x);
+        let height = (width / ratio).max(1.).min(max_y);
+        let place = |side: i8, low: f64, high: f64, size: f64, max: f64| {
+            let start = match side {
+                -1 => high - size,
+                1 => low,
+                _ => (low + high - size) / 2.,
+            };
+            let start = start.min(max - size).max(0.);
+            (start, start + size)
         };
-        (self.left, self.right) = place(x, self.left, self.right, width);
-        (self.top, self.bottom) = place(y, self.top, self.bottom, height);
+        (self.left, self.right) = place(x, self.left, self.right, width, max_x);
+        (self.top, self.bottom) = place(y, self.top, self.bottom, height, max_y);
     }
 
     /// Cut exactly `by` pixels off a side, an edge or a corner named as in
@@ -269,6 +280,34 @@ mod tests {
         let mut f = CropFrame::whole(300, 200);
         f.set_ratio(1.);
         assert_eq!(f, frame(50., 0., 250., 200.));
+    }
+
+    #[test]
+    fn a_corner_dragged_past_the_other_keeps_both_sides_a_pixel() {
+        for ratio in [16. / 9., 9. / 16.] {
+            let mut f = frame(50., 50., 150., 150.);
+            f.drag(Grip::Edge(1, 1), (0., 0.), (0., 0.), PICTURE, Some(ratio));
+            assert!(f.width() >= 1. && f.height() >= 1., "{ratio}: {f:?}");
+            f.drag(
+                Grip::Edge(0, -1),
+                (0., 500.),
+                (0., 0.),
+                PICTURE,
+                Some(ratio),
+            );
+            assert!(f.width() >= 1. && f.height() >= 1., "{ratio}: {f:?}");
+        }
+        let mut thin = CropFrame::whole(1, 200);
+        thin.set_ratio(16. / 9.);
+        assert!(thin.width() >= 1. && thin.height() >= 1., "{thin:?}");
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_picture_is_dragged_back_into_it() {
+        for grip in [Grip::Whole, Grip::Edge(-1, -1), Grip::Edge(1, 1)] {
+            let mut f = frame(400., 300., 900., 700.);
+            f.drag(grip, (10., 10.), (0., 0.), PICTURE, None);
+        }
     }
 
     #[test]

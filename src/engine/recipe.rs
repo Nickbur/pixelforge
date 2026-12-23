@@ -9,7 +9,7 @@ use super::job::{Cancelled, Job};
 use super::sample::Method;
 use super::shapes::Text;
 use super::tone::{Effects, Light, Place, Tables, each_pixel};
-use super::warp::{Corners, lens, rotate};
+use super::warp::{Corners, lens, rotate, turned_size};
 use image::{Rgba, RgbaImage};
 use std::sync::Arc;
 
@@ -65,8 +65,37 @@ pub struct Overlay {
 impl Recipe {
     /// Whether the result has the picture's shape and every pixel depends only
     /// on those near it: then a part can be shown without making the whole.
+    /// The local contrast shares its histograms out over the whole picture, so
+    /// it is not local in that sense.
     pub fn is_local(&self) -> bool {
-        !matches!(self, Recipe::Overlay(_) | Recipe::Turn(_))
+        match self {
+            Recipe::Overlay(_) | Recipe::Turn(_) => false,
+            Recipe::Light(_, recovery) => recovery.local == 0.,
+            _ => true,
+        }
+    }
+
+    /// How far from a pixel those it is made of lie, in pixels of the picture.
+    pub fn reach(&self) -> f32 {
+        match self {
+            Recipe::Light(_, recovery) => recovery.reach(),
+            Recipe::Detail(detail) => detail.reach(),
+            _ => 0.,
+        }
+    }
+
+    /// The size it makes of a picture of `size`.
+    pub fn made_size(&self, size: (u32, u32)) -> (u32, u32) {
+        match self {
+            Recipe::Turn(turn) if turn.degrees != 0. => {
+                turned_size(size, turn.degrees, turn.corners == Corners::CutOff)
+            }
+            Recipe::Overlay(overlay) if overlay.around && overlay.frame > 0. => {
+                let width = overlay.frame.round() as u32;
+                (size.0 + 2 * width, size.1 + 2 * width)
+            }
+            _ => size,
+        }
     }
 
     /// Whether every place on the picture stays where it was; a selection then
@@ -98,7 +127,7 @@ impl Recipe {
                 recovery.apply(&lit, scale, job)
             }
             Recipe::Tables(tables) => each_pixel(pixels, job, |pixel, _, _| tables.apply(pixel)),
-            Recipe::Detail(detail) => detail.apply(pixels, scale, job),
+            Recipe::Detail(detail) => detail.apply(pixels, place, job),
             Recipe::Effects(effects) => effects.apply(pixels, place, job),
             Recipe::Overlay(overlay) => overlay.apply(pixels, scale, job),
             Recipe::Turn(turn) => {
@@ -192,6 +221,50 @@ mod tests {
             colour: Rgba([255, 0, 0, 255]),
             around: true,
         }
+    }
+
+    #[test]
+    fn the_local_contrast_is_made_from_the_whole_picture() {
+        let light = |local| {
+            Recipe::Light(
+                Light::default(),
+                Recovery {
+                    local,
+                    ..Recovery::default()
+                },
+            )
+        };
+        assert!(light(0.).is_local());
+        assert!(!light(0.5).is_local());
+    }
+
+    #[test]
+    fn the_size_a_recipe_makes_is_known_before_it_is_made() {
+        let picture = coordinates(80, 60);
+        let turn = |corners| {
+            Recipe::Turn(Turn {
+                degrees: 30.,
+                lens: 0.,
+                method: Method::Bilinear,
+                corners,
+            })
+        };
+        for corners in [Corners::Fill(Rgba([0; 4])), Corners::CutOff] {
+            let recipe = turn(corners);
+            let made = apply(&recipe, &picture);
+            assert_eq!(recipe.made_size((80, 60)), made.dimensions());
+        }
+        let framed = Recipe::Overlay(Overlay {
+            frame: 7.,
+            ..overlay()
+        });
+        assert_eq!(framed.made_size((80, 60)), (94, 74));
+        let inside = Recipe::Overlay(Overlay {
+            frame: 7.,
+            around: false,
+            ..overlay()
+        });
+        assert_eq!(inside.made_size((80, 60)), (80, 60));
     }
 
     #[test]

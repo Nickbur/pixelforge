@@ -10,7 +10,7 @@ use super::theme;
 use super::tools::{REPLACE_HUE, RESAMPLERS, ToolId};
 use super::values::Value;
 use super::viewport::Fit;
-use super::{Outline, Task, Workbench};
+use super::{Drag, Outline, Task, Workbench};
 use crate::associations::Group;
 use crate::engine::blend::Blend;
 use crate::engine::mask::Mask;
@@ -48,6 +48,11 @@ impl Workbench {
         }
         if needs_picture(cmd) && self.document().is_none() {
             return;
+        }
+        // Escape lets an outline that is being drawn go, it doesn't make it.
+        let draws_outline = matches!(self.drag, Some(Drag::Select(..) | Drag::Mark(..)));
+        if !(cmd == Cmd::Cancel && draws_outline) {
+            self.let_go(window, cx);
         }
         if cmd != Cmd::Cancel {
             self.leave_steps(window, cx);
@@ -209,13 +214,15 @@ impl Workbench {
                 {
                     document.playing = !document.playing;
                     if document.playing {
-                        self.play(cx);
+                        self.play(window, cx);
+                    } else {
+                        self.refresh_histogram(cx);
                     }
                 }
             }
             Cmd::Speed => self.speed = (self.speed + 1) % super::SPEEDS.len(),
-            Cmd::FrameBack => self.step_frame(-1, cx),
-            Cmd::FrameForward => self.step_frame(1, cx),
+            Cmd::FrameBack => self.step_frame(-1, window, cx),
+            Cmd::FrameForward => self.step_frame(1, window, cx),
             Cmd::Tool(tool) => self.take_tool(tool, window, cx),
             Cmd::Apply => self.apply(window, cx),
             Cmd::Reset if self.tool == ToolId::Move && self.values.index("move.what") == 0 => {
@@ -270,8 +277,9 @@ impl Workbench {
 
     /// With the Move tool an arrow nudges by a pixel, with Shift by ten (spec
     /// PT-10). Otherwise Left and Right turn to the picture before and after
-    /// (spec PF30). With Shift, and over two compared ones, they move a picture
-    /// wider than the window, as Up and Down do with a higher one.
+    /// (spec PF30). With Shift they move a picture wider than the window, as Up
+    /// and Down do with a higher one. Over two compared ones they only move:
+    /// turning would end the comparison (spec VW-04).
     fn arrow(&mut self, dx: f64, dy: f64, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         let far = matches!(
             cmd,
@@ -287,7 +295,7 @@ impl Workbench {
                 self.lift_content(window, cx);
                 self.move_lifted(by);
             }
-        } else if dx == 0. || ((far || self.compare.is_some()) && self.viewport.overflows().0) {
+        } else if dx == 0. || self.compare.is_some() || (far && self.viewport.overflows().0) {
             let length = ARROW * f64::from(self.scale) * if far { 5. } else { 1. };
             self.viewport.pan(-dx * length, -dy * length);
         } else {
@@ -359,7 +367,7 @@ impl Workbench {
                         Some(pixels)
                     }
                     Some(Err(error)) => {
-                        this.say(error.what, cx);
+                        this.say(super::in_words(&error), cx);
                         None
                     }
                     None => None,
@@ -523,7 +531,6 @@ impl Workbench {
     // Dialogs
 
     pub(super) fn ask(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_slideshow(window, cx);
         self.open_dialog(Dialog::Unsaved(then), window, cx);
     }
 
@@ -533,6 +540,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The show would turn the pictures under the dialog.
+        self.stop_slideshow(window, cx);
         if let Some(document) = self.document() {
             let dpi = document.picture.details.dpi.unwrap_or(USUAL_DPI);
             let (width, height) = document.stack().size();
@@ -575,6 +584,23 @@ impl Workbench {
         self.replaces = None;
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Another picture takes the place of this one: a dialog about this one
+    /// would show its fields and act on the other.
+    pub(super) fn close_picture_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.dialog,
+            Some(
+                Dialog::Save
+                    | Dialog::Resize
+                    | Dialog::Canvas
+                    | Dialog::Metadata
+                    | Dialog::Unsaved(_)
+            )
+        ) {
+            self.close_dialog(window, cx);
+        }
     }
 
     /// The dialog's main button.
@@ -859,11 +885,10 @@ impl Workbench {
             ("frames.at", Value::Number(n)) => {
                 if let Some(document) = self.document_mut() {
                     document.playing = false;
-                    document.frame = (n as usize)
-                        .saturating_sub(1)
-                        .min(document.frames.len() - 1);
+                    let last = document.frames.len() - 1;
+                    let frame = (n as usize).saturating_sub(1).min(last);
+                    self.show_frame(frame, window, cx);
                 }
-                self.follow_frame();
             }
             ("layer.opacity", Value::Number(n)) => self.set_opacity(n / 100., window, cx),
             ("layer.blend", Value::Index(i)) => self.set_blend(Blend::ALL[i], window, cx),

@@ -37,9 +37,9 @@ const RAW_IN_TIFF: [&str; 14] = [
 const MOST_PIXELS: u64 = 200_000_000;
 const MAX_BYTES: u64 = MOST_PIXELS * 16;
 
-/// An animation keeps at most this much decoded, so a long GIF can't take all
-/// the memory.
-const MAX_ANIMATION_BYTES: usize = 1_500_000_000;
+/// An animation, or a file with pages, keeps at most this much decoded, so a
+/// long GIF can't take all the memory.
+pub(super) const MAX_ANIMATION_BYTES: usize = 1_500_000_000;
 
 /// An SVG has no pixels of its own; a small one is drawn at least this large.
 const SVG_SIDE: f32 = 1024.;
@@ -181,6 +181,7 @@ struct Decoded {
     details: Details,
     layers: Option<Stack>,
     simplified: bool,
+    reduced: bool,
 }
 
 impl Decoded {
@@ -192,6 +193,7 @@ impl Decoded {
             details,
             layers: None,
             simplified: false,
+            reduced: false,
         }
     }
 
@@ -263,6 +265,7 @@ pub fn open(path: &Path) -> Result<Picture, OpenError> {
         mut details,
         layers,
         simplified,
+        reduced,
     } = decoded;
     let icc = details.icc.clone();
     if let Some(icc) = &icc {
@@ -276,6 +279,23 @@ pub fn open(path: &Path) -> Result<Picture, OpenError> {
         }
     }
     let is_jpeg = format == Format::Common(ImageFormat::Jpeg);
+    // The blocks as the picture is shown: one turned on its side at opening has
+    // them turned too.
+    let sideways = details
+        .exif
+        .as_deref()
+        .and_then(super::details::orientation)
+        .is_some_and(|value| (5..=8).contains(&value));
+    let block = is_jpeg
+        .then(|| lossless::block(&file))
+        .flatten()
+        .map(|(across, down)| {
+            if sideways {
+                (down, across)
+            } else {
+                (across, down)
+            }
+        });
     Ok(Picture {
         path: path.to_path_buf(),
         format: format.name(&ending),
@@ -283,11 +303,12 @@ pub fn open(path: &Path) -> Result<Picture, OpenError> {
         frames,
         layers,
         simplified,
+        reduced,
         file_size: file.len() as u64,
         has_alpha,
         profile: details.icc.as_deref().and_then(|icc| Profile::new(icc)),
         stamp,
-        block: is_jpeg.then(|| lossless::block(&file)).flatten(),
+        block,
         details,
     })
 }
@@ -297,12 +318,11 @@ fn decode(file: &[u8], format: Format) -> Result<Decoded, bool> {
     // The decoders with no error of their own say only that they can't.
     let damaged = |made: Option<Decoded>| made.ok_or(false);
     let text = || String::from_utf8_lossy(file).into_owned();
-    let plain = |pixels: Option<RgbaImage>| {
-        damaged(pixels.map(|pixels| {
-            let clear = pixels.pixels().any(|pixel| pixel.0[3] < 255);
-            Decoded::still(pixels, clear, Details::default())
-        }))
+    let still = |pixels: RgbaImage| {
+        let clear = pixels.pixels().any(|pixel| pixel.0[3] < 255);
+        Decoded::still(pixels, clear, Details::default())
     };
+    let plain = |pixels: Option<RgbaImage>| damaged(pixels.map(still));
     match format {
         Format::Common(format) => common(file, format),
         Format::Heif | Format::Avif => damaged(
@@ -313,12 +333,16 @@ fn decode(file: &[u8], format: Format) -> Result<Decoded, bool> {
             raw::decode(file, MOST_PIXELS)
                 .map(|(pixels, details)| Decoded::still(pixels, false, details)),
         ),
-        Format::Psd => damaged(psd::decode(file, MOST_PIXELS).map(|read| Decoded {
-            layers: read.layers,
-            simplified: read.simplified,
-            ..Decoded::still(read.pixels, read.has_alpha, read.details)
-        })),
+        Format::Psd => psd::decode(file, MOST_PIXELS)
+            .map(|read| Decoded {
+                layers: read.layers,
+                simplified: read.simplified,
+                reduced: read.reduced,
+                ..Decoded::still(read.pixels, read.has_alpha, read.details)
+            })
+            .ok_or_else(|| psd::too_large(file, MOST_PIXELS)),
         Format::JpegXl => damaged(jpeg_xl::decode(file, MOST_PIXELS).map(|read| {
+            let reduced = read.deep;
             let kind = if read.frames.len() > 1 {
                 Kind::Animation
             } else {
@@ -328,9 +352,12 @@ fn decode(file: &[u8], format: Format) -> Result<Decoded, bool> {
                 pixels: Arc::new(pixels),
                 delay: held(delay),
             });
-            Decoded::new(frames.collect(), kind, read.has_alpha, read.details)
+            Decoded {
+                reduced,
+                ..Decoded::new(frames.collect(), kind, read.has_alpha, read.details)
+            }
         })),
-        Format::Svg => plain(drawing(file)),
+        Format::Svg => drawing(file).map(still),
         Format::Pcx => plain(old::pcx(file, MOST_PIXELS)),
         Format::Xbm => plain(old::xbm(&text(), MOST_PIXELS)),
         Format::Xpm => plain(old::xpm(&text(), MOST_PIXELS)),
@@ -338,8 +365,8 @@ fn decode(file: &[u8], format: Format) -> Result<Decoded, bool> {
 }
 
 /// Draw an SVG at its own size, or a whole number of times larger when that is
-/// small.
-fn drawing(file: &[u8]) -> Option<RgbaImage> {
+/// small. The error says whether it is too large.
+fn drawing(file: &[u8]) -> Result<RgbaImage, bool> {
     use resvg::{tiny_skia, usvg};
     let options = usvg::Options {
         fontdb: crate::engine::shapes::fonts(),
@@ -347,7 +374,7 @@ fn drawing(file: &[u8]) -> Option<RgbaImage> {
     };
     let tree = usvg::Tree::from_data(file, &options)
         .inspect_err(|e| log::warn!("cannot read the SVG: {e}"))
-        .ok()?;
+        .map_err(|_| false)?;
     let size = tree.size();
     let long = size.width().max(size.height());
     let scale = (SVG_SIDE / long).ceil().max(1.);
@@ -356,15 +383,15 @@ fn drawing(file: &[u8]) -> Option<RgbaImage> {
         (size.height() * scale).round().max(1.),
     );
     if f64::from(width) * f64::from(height) > MOST_PIXELS as f64 {
-        return None;
+        return Err(true);
     }
-    let mut map = tiny_skia::Pixmap::new(width as u32, height as u32)?;
+    let mut map = tiny_skia::Pixmap::new(width as u32, height as u32).ok_or(false)?;
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(scale, scale),
         &mut map.as_mut(),
     );
-    Some(crate::engine::shapes::from_pixmap(map))
+    Ok(crate::engine::shapes::from_pixmap(map))
 }
 
 /// The formats of the `image` crate, with the cases it leaves out.
@@ -383,10 +410,20 @@ fn common(file: &[u8], format: ImageFormat) -> Result<Decoded, bool> {
         && let Some(pixels) = printed(file, &details)
     {
         details.icc = None;
-        return Ok(Decoded::still(pixels, false, details));
+        return Ok(Decoded {
+            reduced: true,
+            ..Decoded::still(pixels, false, details)
+        });
     }
-    if let Some(frames) = animation(file, format).map_err(damaged)? {
-        return Ok(Decoded::new(frames, Kind::Animation, true, details));
+    match animation(file, format) {
+        Ok(Some(frames)) => return Ok(Decoded::new(frames, Kind::Animation, true, details)),
+        Ok(None) => {}
+        // One the decoder can't play, a 16-bit APNG say, still shows its
+        // first picture.
+        Err(image::ImageError::Unsupported(e)) => {
+            log::warn!("the animation can't be played: {e}");
+        }
+        Err(e) => return Err(damaged(e)),
     }
     let mut reader = ImageReader::with_format(Cursor::new(file), format);
     let mut limits = Limits::default();
@@ -404,8 +441,12 @@ fn common(file: &[u8], format: ImageFormat) -> Result<Decoded, bool> {
     }
     let mut decoded = DynamicImage::from_decoder(decoder).map_err(damaged)?;
     decoded.apply_orientation(orientation);
-    let has_alpha = decoded.color().has_alpha();
-    Ok(Decoded::still(eight_bits(decoded), has_alpha, details))
+    let colour = decoded.color();
+    let deep = colour.bytes_per_pixel() > colour.channel_count();
+    Ok(Decoded {
+        reduced: deep,
+        ..Decoded::still(eight_bits(decoded), colour.has_alpha(), details)
+    })
 }
 
 /// The picture at 8 bits a channel; linear light is curved for the screen.
@@ -486,35 +527,49 @@ fn pages(file: &[u8], details: &Details) -> Option<Decoded> {
     limits.decoding_buffer_size = MAX_BYTES as usize;
     limits.intermediate_buffer_size = MAX_BYTES as usize;
     let mut decoder = Decoder::new(Cursor::new(file)).ok()?.with_limits(limits);
-    let mut details = details.clone();
+    // What the pages are kept with; every page is read with the file's own
+    // profile, which CMYK pages need.
+    let mut kept = details.clone();
     let mut out = Vec::new();
     let mut has_alpha = false;
-    loop {
+    let mut reduced = false;
+    let mut bytes = 0;
+    let all_read = loop {
         let (width, height) = decoder.dimensions().ok()?;
         if u64::from(width) * u64::from(height) > MOST_PIXELS {
-            break;
+            break false;
         }
         let turn = decoder
             .get_tag_unsigned::<u16>(Tag::Orientation)
             .ok()
             .and_then(|value| Orientation::from_exif(value as u8));
-        let Some((pixels, alpha, inks)) = page(&mut decoder, &details) else {
-            break;
+        let Some(read) = page(&mut decoder, details) else {
+            break false;
         };
-        if inks {
-            details.icc = None;
+        if read.inks {
+            kept.icc = None;
         }
-        has_alpha |= alpha;
-        let mut image = DynamicImage::from(pixels);
+        has_alpha |= read.alpha;
+        reduced |= read.inks || read.deep;
+        let mut image = DynamicImage::from(read.pixels);
         image.apply_orientation(turn.unwrap_or(Orientation::NoTransforms));
+        let pixels = image.into_rgba8();
+        bytes += pixels.as_raw().len();
         out.push(Frame {
-            pixels: Arc::new(image.into_rgba8()),
+            pixels: Arc::new(pixels),
             delay: Duration::ZERO,
         });
-        if !decoder.more_images() || decoder.next_image().is_err() {
-            break;
+        if !decoder.more_images() {
+            break true;
         }
-    }
+        if bytes > MAX_ANIMATION_BYTES {
+            log::warn!("the file is cut to {} pages", out.len());
+            break false;
+        }
+        if decoder.next_image().is_err() {
+            break false;
+        }
+    };
     if out.is_empty() {
         return None;
     }
@@ -523,24 +578,48 @@ fn pages(file: &[u8], details: &Details) -> Option<Decoded> {
     } else {
         Kind::Still
     };
-    Some(Decoded::new(out, kind, has_alpha, details))
+    Some(Decoded {
+        // Saving over the file would drop the pages not read.
+        reduced: reduced || !all_read,
+        ..Decoded::new(out, kind, has_alpha, kept)
+    })
 }
 
-/// One page of a TIFF, whether it has clear parts, and whether it was made of
-/// inks.
+/// One page of a TIFF.
+struct Page {
+    pixels: RgbaImage,
+    /// It has clear parts.
+    alpha: bool,
+    /// It was made of printing inks.
+    inks: bool,
+    /// It had more than 8 bits a channel.
+    deep: bool,
+}
+
 fn page<R: std::io::Read + std::io::Seek>(
     decoder: &mut tiff::decoder::Decoder<R>,
     details: &Details,
-) -> Option<(RgbaImage, bool, bool)> {
+) -> Option<Page> {
     use tiff::ColorType;
     use tiff::decoder::DecodingResult;
     let (width, height) = decoder.dimensions().ok()?;
     let kind = decoder.colortype().ok()?;
-    let data = match decoder.read_image().ok()? {
-        DecodingResult::U8(data) => data,
-        DecodingResult::U16(data) => data.into_iter().map(|value| (value >> 8) as u8).collect(),
-        DecodingResult::F32(data) => data.into_iter().map(colour::from_linear).collect(),
+    let (data, deep) = match decoder.read_image().ok()? {
+        DecodingResult::U8(data) => (data, false),
+        DecodingResult::U16(data) => (
+            data.into_iter().map(|value| (value >> 8) as u8).collect(),
+            true,
+        ),
+        DecodingResult::F32(data) => (data.into_iter().map(colour::from_linear).collect(), true),
         _ => return None,
+    };
+    let page = |pixels, alpha, inks| {
+        Some(Page {
+            pixels,
+            alpha,
+            inks,
+            deep,
+        })
     };
     let (columns, rows) = (width as usize, height as usize);
     let data = match kind {
@@ -571,23 +650,26 @@ fn page<R: std::io::Read + std::io::Seek>(
     let pixels = match kind {
         ColorType::Gray(1 | 2 | 4 | 8 | 16 | 32) => each(1, |p| [p[0], p[0], p[0], 255])?,
         ColorType::GrayA(8 | 16) => {
-            return Some((each(2, |p| [p[0], p[0], p[0], p[1]])?, true, false));
+            return page(each(2, |p| [p[0], p[0], p[0], p[1]])?, true, false);
         }
         ColorType::RGB(8 | 16 | 32) => each(3, |p| [p[0], p[1], p[2], 255])?,
         ColorType::RGBA(8 | 16) => {
-            return Some((each(4, |p| [p[0], p[1], p[2], p[3]])?, true, false));
+            return page(each(4, |p| [p[0], p[1], p[2], p[3]])?, true, false);
         }
         ColorType::CMYK(8 | 16) => {
             let icc = details.icc.as_deref().map(Vec::as_slice);
             if data.len() < columns * rows * 4 {
                 return None;
             }
-            let pixels = colour::cmyk_to_screen(&data, width, height, icc);
-            return Some((pixels, false, true));
+            return page(
+                colour::cmyk_to_screen(&data, width, height, icc),
+                false,
+                true,
+            );
         }
         _ => return None,
     };
-    Some((pixels, false, false))
+    page(pixels, false, false)
 }
 
 /// Browsers play a frame with no delay at 10 a second; files are made with
@@ -602,20 +684,41 @@ fn held(delay: Duration) -> Duration {
 
 /// The frames of a moving GIF, APNG or WebP; `None` for a still picture.
 fn animation(file: &[u8], format: ImageFormat) -> image::ImageResult<Option<Vec<Frame>>> {
+    // Every frame is drawn on a canvas of the file's size, so that size is
+    // judged before the first one is made.
+    let canvas = |decoder: &dyn ImageDecoder| {
+        let (width, height) = decoder.dimensions();
+        if u64::from(width) * u64::from(height) > MOST_PIXELS {
+            return Err(image::ImageError::Limits(
+                image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
+            ));
+        }
+        Ok(())
+    };
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_BYTES);
     let frames = match format {
-        ImageFormat::Gif => GifDecoder::new(Cursor::new(file))?.into_frames(),
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(Cursor::new(file))?;
+            canvas(&decoder)?;
+            decoder.set_limits(limits)?;
+            decoder.into_frames()
+        }
         ImageFormat::Png => {
-            let decoder = PngDecoder::new(Cursor::new(file))?;
+            let decoder = PngDecoder::with_limits(Cursor::new(file), limits)?;
             if !decoder.is_apng()? {
                 return Ok(None);
             }
+            canvas(&decoder)?;
             decoder.apng()?.into_frames()
         }
         ImageFormat::WebP => {
-            let decoder = WebPDecoder::new(Cursor::new(file))?;
+            let mut decoder = WebPDecoder::new(Cursor::new(file))?;
             if !decoder.has_animation() {
                 return Ok(None);
             }
+            canvas(&decoder)?;
+            decoder.set_limits(limits)?;
             decoder.into_frames()
         }
         _ => return Ok(None),
@@ -718,6 +821,137 @@ mod tests {
     }
 
     #[test]
+    fn a_jpeg_turned_at_opening_has_its_blocks_turned_too() {
+        use crate::engine::job::Job;
+        use crate::picture::encode::{Options, Order, Sampling, make};
+        use crate::picture::tags::{self, Change, Place, Value};
+        use img_parts::{Bytes, ImageEXIF, jpeg::Jpeg};
+        let folder = Folder::new("turned-blocks");
+        let order = Order {
+            picture: Stack::of(Arc::new(coordinates(32, 16)), false),
+            options: Options::Jpeg {
+                quality: 90,
+                sampling: Sampling::Half,
+                progressive: false,
+                keeps: false,
+            },
+            details: Details::default(),
+            profile: None,
+            source: None,
+        };
+        let plain = make(&order, &Job::default()).unwrap().bytes;
+        let mut jpeg = Jpeg::from_bytes(Bytes::from(plain.clone())).unwrap();
+        let exif = tags::edit(
+            &[],
+            &[Change {
+                place: Place::Main,
+                tag: 0x0112,
+                value: Some(Value::Short(6)),
+            }],
+            false,
+        );
+        jpeg.set_exif(Some(Bytes::from(exif)));
+        let turned = jpeg.encoder().bytes().to_vec();
+        let upright = written(&folder, "upright.jpg", &plain).block.unwrap();
+        let sideways = written(&folder, "sideways.jpg", &turned).block.unwrap();
+        assert_eq!(upright, (16, 8));
+        assert_eq!(sideways, (8, 16));
+    }
+
+    #[test]
+    fn an_animation_too_large_to_draw_is_refused_before_its_first_frame() {
+        let folder = Folder::new("huge-gif");
+        let mut file = Vec::new();
+        GifEncoder::new(&mut file)
+            .encode_frame(image::Frame::new(coordinates(1, 1)))
+            .unwrap();
+        // The canvas every frame is drawn on: 65535 by 65535, 17 GB.
+        file[6..10].copy_from_slice(&[0xFF; 4]);
+        let path = folder.0.join("huge.gif");
+        std::fs::write(&path, &file).unwrap();
+        let error = open(&path).unwrap_err();
+        assert_eq!(error.what, "huge.gif is larger than 200 megapixels");
+    }
+
+    /// A PNG chunk with its length and checksum.
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = !0u32;
+        for byte in kind.iter().chain(data) {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let length = (data.len() as u32).to_be_bytes();
+        [&length[..], kind, data, &(!crc).to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn an_animation_that_can_t_be_played_shows_its_picture() {
+        // One pixel at 16 bits a channel, as an animation of one frame: the
+        // player takes 8 bits only.
+        let mut head = 1u32.to_be_bytes().repeat(2);
+        head.extend([16, 6, 0, 0, 0]);
+        let control = [1u32, 0].map(u32::to_be_bytes).concat();
+        let mut frame = [0u32, 1, 1, 0, 0].map(u32::to_be_bytes).concat();
+        frame.extend([0, 1, 0, 1, 0, 0]);
+        let row = [0u8, 0xFF, 0xFF, 0x80, 0, 0x10, 0, 0xFF, 0xFF];
+        let file = [
+            b"\x89PNG\r\n\x1A\n".to_vec(),
+            chunk(b"IHDR", &head),
+            chunk(b"acTL", &control),
+            chunk(b"fcTL", &frame),
+            chunk(
+                b"IDAT",
+                &miniz_oxide::deflate::compress_to_vec_zlib(&row, 6),
+            ),
+            chunk(b"IEND", &[]),
+        ]
+        .concat();
+        let picture = written(&Folder::new("apng-16"), "deep.png", &file);
+        assert_eq!(picture.kind, Kind::Still);
+        assert_eq!(
+            picture.frames[0].pixels.get_pixel(0, 0).0,
+            [255, 128, 16, 255]
+        );
+        assert!(picture.reduced, "16 bits a channel");
+    }
+
+    #[test]
+    fn a_file_with_more_than_is_kept_is_marked() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let folder = Folder::new("reduced");
+        let plain = std::fs::read(folder.picture("plain.png", 4, 4)).unwrap();
+        assert!(!written(&folder, "plain.png", &plain).reduced);
+        let mut deep = Vec::new();
+        image::DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+            2,
+            2,
+            image::Rgba([1000u16, 2000, 3000, 65535]),
+        ))
+        .write_to(&mut Cursor::new(&mut deep), ImageFormat::Png)
+        .unwrap();
+        assert!(written(&folder, "deep.png", &deep).reduced);
+
+        let path = folder.0.join("scan.tiff");
+        let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+        encoder
+            .write_image::<colortype::RGB8>(1, 1, &[9, 8, 7])
+            .unwrap();
+        encoder
+            .write_image::<colortype::RGBA32Float>(1, 1, &[0.5; 4])
+            .unwrap();
+        drop(encoder);
+        let picture = open(&path).unwrap();
+        assert_eq!(picture.frames.len(), 1, "a page Pixelforge can't read");
+        assert!(picture.reduced, "saving over it would drop that page");
+    }
+
+    #[test]
     fn a_tiff_opens_with_its_pages() {
         use tiff::encoder::{TiffEncoder, colortype};
         let folder = Folder::new("pages");
@@ -768,6 +1002,26 @@ mod tests {
                 "phone.HEIC is not a picture Pixelforge can read",
             ),
             (write("cut.psd", b"8BPS\0\x01"), "cut.psd is damaged"),
+            (
+                write(
+                    "huge.psb",
+                    &[
+                        &b"8BPS\0\x02\0\0\0\0\0\0\0\x03"[..],
+                        &20_000u32.to_be_bytes(),
+                        &20_000u32.to_be_bytes(),
+                        b"\0\x08\0\x03",
+                    ]
+                    .concat(),
+                ),
+                "huge.psb is larger than 200 megapixels",
+            ),
+            (
+                write(
+                    "huge.svg",
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"/>"#,
+                ),
+                "huge.svg is larger than 200 megapixels",
+            ),
         ] {
             let error = open(&path).unwrap_err();
             assert_eq!(error.what, what);
@@ -899,12 +1153,11 @@ mod tests {
             .unwrap();
         compressor.set_subsamp(turbojpeg::Subsamp::None).unwrap();
         let file = compressor.compress_to_vec(ink.as_deref()).unwrap();
-        let [r, g, b, _] = written(&folder, "a.jpg", &file).frames[0]
-            .pixels
-            .get_pixel(3, 3)
-            .0;
+        let picture = written(&folder, "a.jpg", &file);
+        let [r, g, b, _] = picture.frames[0].pixels.get_pixel(3, 3).0;
         // libjpeg-turbo marks its CMYK the way Photoshop does, so full ink is 0.
         assert!(r < 5 && g > 250 && b > 250, "{r} {g} {b}");
+        assert!(picture.reduced, "saved over, the inks would be RGB");
     }
 
     #[test]

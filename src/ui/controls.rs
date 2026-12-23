@@ -173,15 +173,38 @@ impl Workbench {
         }
     }
 
-    /// Why Undo and Redo do nothing now, for their tooltips.
+    /// Why a button does nothing now, for its tooltip.
     pub(super) fn why_dim(&self, cmd: Cmd) -> Option<&'static str> {
-        match cmd {
-            Cmd::Undo | Cmd::Redo if self.usable(cmd) => None,
-            Cmd::Undo | Cmd::Redo if self.task.is_some() => Some(BUSY),
-            Cmd::Undo => Some("Nothing to undo yet"),
-            Cmd::Redo => Some("Nothing to redo"),
-            _ => None,
+        use super::layering::{HOW_TO_CHOOSE, ONE_LAYER};
+        if self.usable(cmd) {
+            return None;
         }
+        let layered = self.document().is_some_and(super::Document::takes_layers);
+        Some(match cmd {
+            Cmd::Undo | Cmd::Redo if self.task.is_some() => BUSY,
+            Cmd::Undo => "Nothing to undo yet",
+            Cmd::Redo => "Nothing to redo",
+            _ if self.document().is_none() => "Open a picture first",
+            Cmd::Previous | Cmd::Next | Cmd::Slideshow => "No other pictures in this folder",
+            Cmd::NewLayer
+            | Cmd::DuplicateLayer
+            | Cmd::DeleteLayer
+            | Cmd::LayerUp
+            | Cmd::LayerDown
+            | Cmd::MergeDown
+            | Cmd::MergeLayers
+            | Cmd::MergeAll
+                if !layered =>
+            {
+                ONE_LAYER
+            }
+            Cmd::LayerUp => "The layer is at the top already",
+            Cmd::LayerDown | Cmd::MergeDown => "There is no layer under this one",
+            Cmd::MergeLayers => HOW_TO_CHOOSE,
+            Cmd::MergeAll => "There is one layer only",
+            Cmd::DeleteLayer => "A picture keeps one layer at least",
+            _ => return None,
+        })
     }
 
     /// Whether a button of a sub-panel has switched something on that waits

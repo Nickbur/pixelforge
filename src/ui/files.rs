@@ -78,3 +78,32 @@ pub(super) fn ask_for_place(
         }
     }
 }
+
+/// `path` with `ending`. A name typed with another ending keeps it and gets
+/// this one after it: put in its place, "photo.jpg" asked for a mask would
+/// write over "photo.png" without a question.
+pub(super) fn ending_in(path: PathBuf, ending: &str) -> PathBuf {
+    let right = path
+        .extension()
+        .is_some_and(|end| end.eq_ignore_ascii_case(ending));
+    if right {
+        return path;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{ending}"));
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_another_ending_keeps_it() {
+        let ending = |path: &str| ending_in(PathBuf::from(path), "png");
+        assert_eq!(ending("/a/mask.png"), PathBuf::from("/a/mask.png"));
+        assert_eq!(ending("/a/mask.PNG"), PathBuf::from("/a/mask.PNG"));
+        assert_eq!(ending("/a/mask"), PathBuf::from("/a/mask.png"));
+        assert_eq!(ending("/a/photo.jpg"), PathBuf::from("/a/photo.jpg.png"));
+    }
+}

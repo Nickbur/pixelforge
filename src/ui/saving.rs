@@ -220,6 +220,11 @@ impl Workbench {
             );
         }
         let simplified = document.picture.simplified;
+        // A JPEG that was only turned keeps its own blocks, inks and all.
+        let lossless = matches!(options, Options::Jpeg { keeps: true, .. })
+            && document.picture.format == Format::Jpeg.names().0
+            && document.history.turns().is_some();
+        let reduced = document.picture.reduced && !lossless;
         let own = document.picture.path.clone();
         let still = document.picture.kind == Kind::Still;
         let own_stem = own.file_stem().unwrap_or_default().to_string_lossy();
@@ -235,8 +240,7 @@ impl Workbench {
         if self.saving == Saving::Elsewhere {
             let then = self.after_save.take();
             self.close_dialog(window, cx);
-            self.after_save = then;
-            self.ask_where(path, window, cx);
+            self.ask_where(path, then, window, cx);
             return;
         }
         let name = path
@@ -244,11 +248,15 @@ impl Workbench {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let takes_place = path.exists() && (path != own || !still || simplified);
+        let takes_place = path.exists() && (path != own || !still || simplified || reduced);
         if takes_place && self.replaces.as_ref() != Some(&path) {
-            let text = if path == own && still {
+            let text = if path == own && still && simplified {
                 format!(
                     "{name} has groups, masks, smart objects, effects or text that would be lost. Press Save again to do it."
+                )
+            } else if path == own && still {
+                format!(
+                    "{name} has deeper colors, printing inks or saved selections that Pixelforge doesn't keep, and would get only what is shown. Press Save again to do it."
                 )
             } else if path == own {
                 format!(
@@ -265,7 +273,13 @@ impl Workbench {
         self.save_to(path, then, window, cx);
     }
 
-    fn ask_where(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_where(
+        &mut self,
+        path: PathBuf,
+        then: Option<Then>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let format = self.save_options().format();
         let (kind, ending) = format.names();
         let question = Question {
@@ -279,13 +293,22 @@ impl Workbench {
             .into_owned();
         let folder = path.parent().map(Path::to_path_buf);
         let place = ask_for_place(question, folder, &name, window);
+        let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             let chosen = place.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let then = this.after_save.take();
                 let Some(mut path) = chosen else {
                     return;
                 };
+                // The answer is about the picture that was shown when it was
+                // asked for.
+                if this.generation != generation {
+                    this.say(
+                        "Not saved: another picture was opened meanwhile. Open the first one and save it again",
+                        cx,
+                    );
+                    return;
+                }
                 let ends_right = path
                     .extension()
                     .and_then(|end| Format::of_ending(&end.to_string_lossy()))
@@ -322,6 +345,14 @@ impl Workbench {
             .into_owned();
         let target = path.clone();
         let details = order.details.clone();
+        // What the save is for, as it was asked: the dialog may be open again
+        // and another picture shown by the time it is written.
+        let (generation, as_frame, format) = (
+            self.generation,
+            self.saving == Saving::Frame,
+            self.save_options().format(),
+        );
+        let shown_details = self.document().map(|d| d.picture.details.clone());
         let make = move |job: &Job| {
             let made = encode::make(&order, job).and_then(|made| {
                 job.check()?;
@@ -346,23 +377,34 @@ impl Workbench {
                 Ok(saved) => saved,
                 Err(text) => return this.say(text, cx),
             };
-            let format = this.save_options().format();
-            let keeps_document = this.saving == Saving::Frame;
-            if let Some(document) = this.document_mut() {
+            if this.generation != generation {
+                return this.say(format!("Saved {name}"), cx);
+            }
+            let mut whole = false;
+            if let Some(document) = this.document_mut()
+                // One frame or page of several, or a still saved as a frame,
+                // leaves the picture's own file without the changes.
+                && !as_frame
+                && document.picture.kind == Kind::Still
+            {
+                whole = true;
                 document.history.saved();
-                document.details_changed = false;
-                if !keeps_document {
-                    let picture = &mut document.picture;
-                    picture.stamp = Stamp::of(&path);
-                    picture.simplified = false;
-                    picture.format = format.names().0;
-                    picture.file_size = length;
-                    picture.block = block;
+                let picture = &mut document.picture;
+                // Fields or a resolution typed while it was written are not in
+                // the file yet.
+                if shown_details.as_ref() == Some(&picture.details) {
                     picture.details = details;
-                    picture.path = path.clone();
-                    window.set_document_path(Some(&path));
-                    this.siblings = Siblings::around(&path);
+                    document.details_changed = false;
                 }
+                picture.stamp = Stamp::of(&path);
+                picture.simplified = false;
+                picture.reduced = false;
+                picture.format = format.names().0;
+                picture.file_size = length;
+                picture.block = block;
+                picture.path = path.clone();
+                window.set_document_path(Some(&path));
+                this.siblings = Siblings::around(&path);
             }
             this.retitle(window);
             let drops = this.drops_layers().is_some();
@@ -379,11 +421,16 @@ impl Workbench {
                 cx,
             );
             match then {
+                // The other frames or pages still have their changes: the
+                // question comes again instead of leaving them.
+                Some(then) if !whole => this.ask(then, window, cx),
                 Some(Then::Open(path)) => this.load(path, window, cx),
                 Some(Then::Close) => this.leave(cx),
                 None => {}
             }
         });
+        // Opening another picture must not stop the write that was asked for.
+        self.drops = None;
     }
 
     // The fields
@@ -519,7 +566,7 @@ impl Workbench {
             let Some(path) = place.await else {
                 return;
             };
-            let path = path.with_extension("png");
+            let path = super::files::ending_in(path, "png");
             let work = cx.background_spawn(async move { write_mask(&mask, &path) });
             let written = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -571,5 +618,60 @@ fn write_mask(mask: &Mask, path: &Path) -> Result<(), String> {
     match encode::write(path, &out) {
         Err(Failure::Told(text)) => Err(text),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Saving;
+    use crate::settings::Settings;
+    use crate::ui::Workbench;
+    use crate::ui::command::Cmd;
+    use crate::ui::dialogs::{Dialog, Then};
+    use crate::ui::window_tests::Window;
+
+    #[test]
+    fn a_page_saved_on_the_way_out_asks_again_for_the_file_itself() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut window = Window::new("pages-out", Settings::default());
+        let path = window.folder.0.join("scan.tiff");
+        let mut encoder = TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+        for _ in 0..2 {
+            encoder
+                .write_image::<colortype::RGB8>(4, 2, &[90; 24])
+                .unwrap();
+        }
+        drop(encoder);
+        window.open(path);
+        window.run(Cmd::FlipHorizontal);
+        assert!(!window.cx.simulate_close());
+        window.click("Save...");
+        window.keys("enter");
+        assert!(window.folder.0.join("scan-1.tiff").exists());
+        assert_eq!(
+            window.read(|this| this.dialog.clone()),
+            Some(Dialog::Unsaved(Then::Close)),
+            "scan.tiff itself is not flipped"
+        );
+        assert!(window.read(Workbench::is_changed));
+    }
+
+    #[test]
+    fn fields_typed_while_the_picture_is_written_wait_for_the_next_save() {
+        let mut window = Window::with("typed-during-save", &[("a.png", 40, 30)]);
+        window.run(Cmd::FlipHorizontal);
+        window.update(|this, window, cx| {
+            this.open_save(Saving::Here, window, cx);
+            this.accept_save(window, cx);
+            let document = this.document_mut().unwrap();
+            document.picture.details.dpi = Some(123.);
+            document.details_changed = true;
+        });
+        window.settle();
+        assert_eq!(window.notice(), "Saved a.png");
+        let details_changed = window.read(|this| this.document().unwrap().details_changed);
+        assert!(details_changed, "the resolution is not in the file yet");
+        let dpi = window.read(|this| this.document().unwrap().picture.details.dpi);
+        assert_eq!(dpi, Some(123.));
     }
 }

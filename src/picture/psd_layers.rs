@@ -142,7 +142,19 @@ pub fn read(section: &[u8], frame: Frame) -> Option<(Stack, bool)> {
         .iter()
         .map(|record| covered(record.rect, size))
         .sum();
-    if all > MOST_PIXELS {
+    // Each layer and mask is read whole before what lies off the picture is
+    // cut away, and the layers are read side by side: their own rectangles,
+    // not only their parts on the picture, decide the memory that takes.
+    let whole_rects: u64 = records
+        .iter()
+        .flat_map(|record| [Some(record.rect), record.mask.map(|(rect, _)| rect)])
+        .flatten()
+        .map(|rect| {
+            let (width, height) = rect.size();
+            (width as u64).saturating_mul(height as u64)
+        })
+        .fold(0, u64::saturating_add);
+    if all > MOST_PIXELS || whole_rects > 2 * MOST_PIXELS {
         return None;
     }
     let whole = records.iter().all(|record| {
@@ -157,17 +169,22 @@ fn covered(rect: Rect, size: (u32, u32)) -> u64 {
         .map_or(0, |area| u64::from(area.width) * u64::from(area.height))
 }
 
-fn deep_block<'a>(rest: &mut Cursor<'a>, large: bool) -> Option<&'a [u8]> {
+/// The layers of a picture with 16 or 32 bits a channel, which lie in a block
+/// behind the masks.
+pub(super) fn deep_block<'a>(rest: &mut Cursor<'a>, large: bool) -> Option<&'a [u8]> {
     let masks = rest.long()?;
     rest.take(masks)?;
     loop {
         rest.take(4)?;
         let key = rest.take(4)?;
-        let long = large && (key == b"Lr16" || key == b"Mt16" || key == b"LMsk");
+        let long = large
+            && [b"Lr16", b"Lr32", b"Mt16", b"Mt32", b"LMsk"]
+                .iter()
+                .any(|name| name.as_slice() == key);
         let length = rest.length(long)?;
         let data = rest.take(length)?;
         rest.take(length.next_multiple_of(4) - length)?;
-        if key == b"Lr16" {
+        if key == b"Lr16" || key == b"Lr32" {
             return Some(data);
         }
     }
@@ -531,6 +548,10 @@ fn differ(a: [u8; 4], b: [u8; 4], far: i32) -> bool {
 }
 
 // Writing
+
+/// Photoshop opens a PSD of at most 2 GB, and the lengths inside one hold no
+/// more: a larger file would come out broken.
+pub const MOST_BYTES: usize = i32::MAX as usize;
 
 /// A PSD with the layers, and the finished picture for programs that read no
 /// layers.
@@ -1119,5 +1140,28 @@ mod tests {
             ..FRAME
         };
         assert!(read(&section(&[huge]), large).is_none(), "too much memory");
+    }
+
+    #[test]
+    fn a_layer_far_larger_than_the_picture_is_refused_before_it_is_read() {
+        // 40 by 100 million pixels with no transparency of their own: read
+        // whole, the opaque alpha alone would take 4 GB.
+        let mut info = 1u16.to_be_bytes().to_vec();
+        for side in [0, 0, 100_000_000, 40i32] {
+            info.extend(side.to_be_bytes());
+        }
+        info.extend(3u16.to_be_bytes());
+        for id in [0i16, 1, 2] {
+            info.extend(id.to_be_bytes());
+            info.extend(2u32.to_be_bytes());
+        }
+        info.extend(b"8BIMnorm");
+        info.extend([255, 0, 0, 0]);
+        info.extend(12u32.to_be_bytes());
+        info.extend([0; 12]);
+        info.extend([0; 6]);
+        let mut section = Vec::new();
+        with_length(&mut section, |out| out.extend(info));
+        assert!(read(&section, FRAME).is_none());
     }
 }

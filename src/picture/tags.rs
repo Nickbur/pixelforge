@@ -291,30 +291,47 @@ pub fn edit(block: &[u8], changes: &[Change], keep_next: bool) -> Vec<u8> {
     writer.bytes
 }
 
+/// A camera maker's notes and a DNG's private data: often most of a block, and
+/// read only by the maker's own programs.
+const PRIVATE: [u16; 2] = [0x927C, 0xC634];
+
 /// A block of its own with the tags of `source`, a TIFF file or an EXIF block
 /// grown too long: nothing about pixels, no thumbnail, nothing unused.
 pub fn compact(source: &[u8]) -> Option<Vec<u8>> {
+    compacted(source, &[])
+}
+
+/// [`compact`] without the private notes of [`PRIVATE`], for a block that has
+/// to fit into the 64 KB a JPEG gives it.
+pub fn compact_small(source: &[u8]) -> Option<Vec<u8>> {
+    compacted(source, &PRIVATE)
+}
+
+fn compacted(source: &[u8], left_out: &[u16]) -> Option<Vec<u8>> {
     let reader = Reader::new(source)?;
     let (main, _) = reader.directory(reader.long(4)?)?;
     let mut writer = Writer {
         bytes: source[..8].to_vec(),
         little: reader.little,
     };
-    let copy = |entries: &[Entry], writer: &mut Writer, main: bool| -> Vec<Entry> {
-        entries
-            .iter()
-            .filter(|entry| {
-                let pointer = [EXIF_POINTER, GPS_POINTER, INTEROP_POINTER].contains(&entry.tag);
-                let pixels = main && ABOUT_PIXELS.iter().any(|range| range.contains(&entry.tag));
-                !pointer && !pixels
-            })
-            .filter_map(|entry| {
-                let data = reader.value(entry)?;
-                Some(writer.entry(entry.tag, entry.kind, entry.count, &data))
-            })
-            .collect()
+    let copy = |entries: &[Entry], writer: &mut Writer, main: bool| -> Option<Vec<Entry>> {
+        let mut out = Vec::new();
+        for entry in entries {
+            let pointer = [EXIF_POINTER, GPS_POINTER, INTEROP_POINTER].contains(&entry.tag);
+            let pixels = main && ABOUT_PIXELS.iter().any(|range| range.contains(&entry.tag));
+            if pointer || pixels || left_out.contains(&entry.tag) {
+                continue;
+            }
+            if let Some(data) = reader.value(entry) {
+                out.push(writer.entry(entry.tag, entry.kind, entry.count, &data));
+            }
+            if writer.bytes.len() > most_copied(source) {
+                return None;
+            }
+        }
+        Some(out)
     };
-    let mut out = copy(&main, &mut writer, true);
+    let mut out = copy(&main, &mut writer, true)?;
     for pointer in [EXIF_POINTER, GPS_POINTER] {
         let Some((entries, _)) = reader
             .pointer(&main, pointer)
@@ -322,7 +339,7 @@ pub fn compact(source: &[u8]) -> Option<Vec<u8>> {
         else {
             continue;
         };
-        let entries = copy(&entries, &mut writer, false);
+        let entries = copy(&entries, &mut writer, false)?;
         let at = writer.directory(entries, 0);
         out.push(writer.value(pointer, &Value::Long(at)));
     }
@@ -382,27 +399,40 @@ pub fn all(block: &[u8]) -> Vec<Kept> {
         let reader = Reader::new(block)?;
         let (main, _) = reader.directory(reader.long(4)?)?;
         let mut out = Vec::new();
-        let mut add = |place, entries: &[Entry]| {
+        let mut copied = 0;
+        let mut add = |place, entries: &[Entry]| -> Option<()> {
             for entry in entries {
                 if ![EXIF_POINTER, GPS_POINTER, INTEROP_POINTER].contains(&entry.tag)
                     && let Some(value) = reader.value(entry)
                 {
+                    copied += value.len();
+                    if copied > most_copied(block) {
+                        return None;
+                    }
                     out.push((place, entry.tag, entry.kind, value));
                 }
             }
+            Some(())
         };
-        add(Place::Main, &main);
+        add(Place::Main, &main)?;
         for (place, pointer) in [(Place::Exif, EXIF_POINTER), (Place::Gps, GPS_POINTER)] {
             if let Some((entries, _)) = reader
                 .pointer(&main, pointer)
                 .and_then(|at| reader.directory(at))
             {
-                add(place, &entries);
+                add(place, &entries)?;
             }
         }
         Some(out)
     };
     read().unwrap_or_default()
+}
+
+/// What may be copied out of a block of tags. The values of a real one are
+/// parts of it, each in a place of its own; a block whose tags point at the
+/// same bytes again and again would ask for gigabytes out of a small file.
+fn most_copied(block: &[u8]) -> usize {
+    block.len() * 2 + 4096
 }
 
 #[cfg(test)]
@@ -505,6 +535,22 @@ mod tests {
     fn nonsense_is_no_block() {
         assert!(compact(b"II*\0\xFF\xFF\xFF\x7F").is_none());
         assert!(all(b"hello").is_empty());
+
+        // Every tag says its value is the whole block: copied, 200 of them
+        // would make the block 200 times its own size.
+        let count = 200u16;
+        let length = 8 + 2 + 12 * u32::from(count) + 4;
+        let mut echo = b"II*\0\x08\0\0\0".to_vec();
+        echo.extend(count.to_le_bytes());
+        for index in 0..count {
+            echo.extend((0xC000 + index).to_le_bytes());
+            echo.extend(1u16.to_le_bytes());
+            echo.extend(length.to_le_bytes());
+            echo.extend(0u32.to_le_bytes());
+        }
+        echo.extend([0; 4]);
+        assert!(compact(&echo).is_none());
+        assert!(all(&echo).is_empty());
         let fresh = edit(
             b"nonsense",
             &[set(Place::Main, 0x013B, Value::Text("A".into()))],

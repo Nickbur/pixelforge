@@ -7,11 +7,13 @@
 
 use super::command::Cmd;
 use super::crop::CropFrame;
+use super::models::{Cut, Marks};
 use super::theme::{hsla, palette};
 use super::viewport::Viewport;
 use super::{Document, Outline, Workbench};
 use crate::assets::icon;
 use crate::engine::history::{Redraw, State};
+use crate::engine::warp::Quad;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,6 +54,12 @@ struct Before {
     crop_exact: bool,
     outline: Option<Outline>,
     layer: usize,
+    /// What a step to another size drops, as their places would mean nothing
+    /// there.
+    marks: Marks,
+    cut: Option<Cut>,
+    quad: Option<Quad>,
+    text_at: Option<(f64, f64)>,
 }
 
 /// "Undo 3 steps", under the list.
@@ -66,7 +74,7 @@ fn sum(undo: bool, count: usize) -> String {
 
 impl Workbench {
     /// Take back one step, or make it again, and say what that touched.
-    fn step(&mut self, undo: bool) -> Option<Redraw> {
+    fn step(&mut self, undo: bool, cx: &mut Context<Self>) -> Option<Redraw> {
         let Document {
             frames,
             selection,
@@ -74,12 +82,15 @@ impl Workbench {
             ..
         } = self.document_mut()?;
         let state = State { frames, selection };
-        let (_, touched) = if undo {
+        let made = if undo {
             history.undo(state)
         } else {
             history.redo(state)
-        }?;
-        Some(touched)
+        };
+        if let Some(text) = history.take_loss() {
+            self.say(text, cx);
+        }
+        made.map(|(_, touched)| touched)
     }
 
     /// The commands Undo and Redo.
@@ -87,7 +98,7 @@ impl Workbench {
         if self.is_busy(cx) {
             return;
         }
-        if let Some(touched) = self.step(undo) {
+        if let Some(touched) = self.step(undo, cx) {
             self.picture_changed(touched, window, cx);
         }
     }
@@ -121,6 +132,10 @@ impl Workbench {
                 crop_exact: self.crop_exact,
                 outline: self.outline.clone(),
                 layer,
+                marks: self.marks.clone(),
+                cut: self.cut.clone(),
+                quad: self.quad,
+                text_at: self.text_at,
             },
         });
         cx.notify();
@@ -147,13 +162,20 @@ impl Workbench {
             && gone != wanted
         {
             let further = gone < wanted;
-            let touched = self.step(undo == further);
+            let touched = self.step(undo == further, cx);
             if let Some(steps) = &mut self.steps {
                 match touched {
                     Some(_) if further => steps.gone += 1,
                     Some(_) => steps.gone -= 1,
-                    // A step that can't be read back ends the way.
-                    None => steps.wanted = gone,
+                    // A step that can't be read back ends the list where the
+                    // picture got to, with the way home still there.
+                    None if further && gone > 0 => {
+                        steps.names.truncate(gone);
+                        steps.wanted = gone;
+                    }
+                    // With no way home, what the list would put back no
+                    // longer fits the picture.
+                    None => self.steps = None,
                 }
             }
             redraw = match (redraw, touched) {
@@ -165,10 +187,11 @@ impl Workbench {
             }
         }
         if let Some(redraw) = redraw {
-            self.redraw_touched(redraw, window);
+            self.redraw_touched(redraw, window, cx);
             cx.notify();
         }
         let Some(steps) = &mut self.steps else {
+            self.follow_pixels(window, cx);
             return;
         };
         if steps.gone == steps.wanted || std::mem::replace(&mut steps.goes_on, true) {
@@ -201,6 +224,10 @@ impl Workbench {
             self.crop = before.crop;
             self.crop_exact = before.crop_exact;
             self.outline = before.outline;
+            self.marks = before.marks;
+            self.cut = before.cut;
+            self.quad = before.quad;
+            self.text_at = before.text_at;
             if let Some(document) = self.document_mut() {
                 document.stack_mut().set_active(before.layer);
             }
@@ -372,6 +399,76 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::sum;
+    use crate::settings::Settings;
+    use crate::ui::window_tests::Window;
+    use std::time::{Duration, Instant};
+
+    /// A picture mirrored this many times, with no step but the newest kept in
+    /// memory.
+    fn mirrored(name: &str, times: usize) -> Window {
+        let settings = Settings {
+            undo_megabytes: 0,
+            ..Settings::default()
+        };
+        let mut window = Window::new(name, settings);
+        let path = window.folder.picture("a.png", 90, 70);
+        window.open(path);
+        for _ in 0..times {
+            window.command("shift-h");
+        }
+        window
+    }
+
+    /// Delete what waits on the disk, once all of it is there.
+    fn lose_scratch(window: &Window, count: usize) {
+        let scratch = window.folder.0.join("scratch");
+        let files = || std::fs::read_dir(&scratch).into_iter().flatten().flatten();
+        let written = || files().filter(|file| file.metadata().is_ok_and(|m| m.len() > 0));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while written().count() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the steps never reached the disk"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A file is there a moment before the step counts as written.
+        std::thread::sleep(Duration::from_millis(100));
+        for file in files() {
+            std::fs::remove_file(file.path()).expect("a scratch file");
+        }
+    }
+
+    fn notice(window: &mut Window) -> String {
+        window.read(|this| this.notice.clone().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn a_step_lost_from_the_disk_is_told_in_the_status_bar() {
+        let mut window = mirrored("steps-lost", 3);
+        lose_scratch(&window, 2);
+        window.command("z");
+        window.command("z");
+        assert!(notice(&mut window).starts_with("Couldn't read the older steps"));
+        let left = window.read(|this| this.document().unwrap().history.behind().count());
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_list_of_steps_ends_at_the_one_that_is_lost() {
+        let mut window = mirrored("steps-lost-list", 3);
+        let start = window.read(|this| this.document().unwrap().stack().flat());
+        lose_scratch(&window, 2);
+        window.click("undo-steps");
+        window.update(|this, window, cx| this.show_step(3, window, cx));
+        let list = window.read(|this| {
+            let steps = this.steps.as_ref().unwrap();
+            (steps.gone, steps.names.len())
+        });
+        assert_eq!(list, (1, 1));
+        window.keys("escape");
+        assert!(window.read(|this| this.document().unwrap().stack().flat()) == start);
+    }
 
     #[test]
     fn the_line_under_the_list_counts_the_steps() {

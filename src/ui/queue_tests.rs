@@ -176,6 +176,22 @@ fn a_crop_for_another_shape_is_not_made() {
 }
 
 #[test]
+fn a_perspective_applied_during_other_work_waits_its_turn() {
+    let mut window = Window::with("queue-perspective", &[("a.png", 60, 40)]);
+    window.update(|this, window, cx| {
+        this.quad = Some([(5., 4.), (55., 2.), (58., 38.), (2., 36.)]);
+        this.run(Cmd::FlipVertical, window, cx);
+        this.apply_quad(window, cx);
+        assert_eq!(this.waiting.len(), 1);
+        assert!(this.queue_words().unwrap().contains("Perspective"));
+    });
+    window.settle();
+    let size = window.size();
+    assert_ne!(size, (60, 40), "the corners made it another shape");
+    assert!(window.read(|this| this.quad.is_none()));
+}
+
+#[test]
 fn what_cannot_wait_says_so() {
     let mut window = Window::with("queue-busy", &[("a.png", 60, 40)]);
     window.update(|this, window, cx| {

@@ -6,7 +6,7 @@
 use super::Area;
 use super::job::{Cancelled, Job};
 use super::plane::blur;
-use super::tone::{each_pixel, luma, to_hsl};
+use super::tone::{Place, each_pixel, luma, to_hsl};
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 
@@ -92,8 +92,32 @@ pub struct Detail {
 }
 
 impl Detail {
-    /// `scale` is how many preview pixels one picture pixel takes, at most 1.
-    pub fn apply(&self, pixels: &RgbaImage, scale: f32, job: &Job) -> Result<RgbaImage, Cancelled> {
+    /// How far from a pixel those it is made of lie, in pixels of the picture:
+    /// the room a part needs around it to come out as it does in the whole.
+    pub fn reach(&self) -> f32 {
+        let blur = match self.blur {
+            // The bell of a Gaussian blur fades out at three of its widths.
+            Blur::Gaussian => self.blur_radius * 1.5,
+            Blur::Box | Blur::Motion => self.blur_radius,
+        };
+        let sharpen = if self.sharpen > 0. {
+            self.radius * 3.
+        } else {
+            0.
+        };
+        let noise = if self.reduce > 0. { 4. } else { 0. };
+        blur.max(0.) + sharpen + noise
+    }
+
+    /// `place` says where the part lies and how many picture pixels one of its
+    /// own stands for.
+    pub fn apply(
+        &self,
+        pixels: &RgbaImage,
+        place: Place,
+        job: &Job,
+    ) -> Result<RgbaImage, Cancelled> {
+        let scale = 1. / place.step;
         let mut out = pixels.clone();
         if self.reduce > 0. {
             out = smooth_noise(&out, self.reduce, scale, job)?;
@@ -109,8 +133,14 @@ impl Detail {
         job.step(0.9)?;
         if self.add > 0. {
             let strength = self.add * 80.;
+            // The grain lies on the picture: a part shows the grain the whole
+            // has there, wherever the part starts.
+            let (left, top) = (
+                (place.corner.0 * scale).round() as u32,
+                (place.corner.1 * scale).round() as u32,
+            );
             out = each_pixel(&out, job, |[r, g, b, a], x, y| {
-                let grain = noise(x, y) * strength;
+                let grain = noise(x + left, y + top) * strength;
                 let [r, g, b] =
                     [r, g, b].map(|value| (f32::from(value) + grain).round().clamp(0., 255.) as u8);
                 [r, g, b, a]
@@ -282,6 +312,15 @@ pub struct Recovery {
 impl Recovery {
     pub fn is_nothing(&self) -> bool {
         *self == Recovery::default()
+    }
+
+    /// As [`Detail::reach`]: shadows and highlights are told by a blur of 24.
+    pub fn reach(&self) -> f32 {
+        if self.shadows != 0. || self.highlights != 0. {
+            72.
+        } else {
+            0.
+        }
     }
 
     pub fn apply(&self, pixels: &RgbaImage, scale: f32, job: &Job) -> Result<RgbaImage, Cancelled> {
@@ -569,7 +608,10 @@ mod tests {
     };
 
     fn detail(detail: Detail, pixels: &RgbaImage) -> RgbaImage {
-        detail.apply(pixels, 1., &Job::default()).unwrap()
+        let (width, height) = pixels.dimensions();
+        detail
+            .apply(pixels, Place::whole(width, height), &Job::default())
+            .unwrap()
     }
 
     /// Black on the left, white on the right.
@@ -644,6 +686,48 @@ mod tests {
             ..strong
         };
         assert_eq!(detail(held, &edge()), edge());
+    }
+
+    #[test]
+    fn a_part_gets_the_grain_the_whole_has_there() {
+        let grain = Detail {
+            add: 0.4,
+            ..NOTHING
+        };
+        let whole = detail(grain, &edge());
+        let part = image::imageops::crop_imm(&edge(), 10, 7, 30, 20).to_image();
+        let place = Place {
+            whole: (60., 40.),
+            corner: (10., 7.),
+            step: 1.,
+        };
+        let made = grain.apply(&part, place, &Job::default()).unwrap();
+        assert_eq!(
+            made,
+            image::imageops::crop_imm(&whole, 10, 7, 30, 20).to_image()
+        );
+    }
+
+    #[test]
+    fn a_wider_filter_reaches_further() {
+        let blur = |radius| Detail {
+            blur_radius: radius,
+            ..NOTHING
+        };
+        assert_eq!(NOTHING.reach(), 0.);
+        assert!(blur(100.).reach() > blur(10.).reach());
+        let sharp = Detail {
+            sharpen: 1.,
+            radius: 4.,
+            ..NOTHING
+        };
+        assert_eq!(sharp.reach(), 12.);
+        assert_eq!(Recovery::default().reach(), 0.);
+        let lifted = Recovery {
+            shadows: 0.5,
+            ..Recovery::default()
+        };
+        assert_eq!(lifted.reach(), 72.);
     }
 
     #[test]

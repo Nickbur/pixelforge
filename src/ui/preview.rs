@@ -91,7 +91,8 @@ struct Made {
 /// A preview of the whole picture is made from a copy no larger than this.
 const MOST_PIXELS: u64 = 6_000_000;
 
-/// Pixels around the part in view that a blur may reach for.
+/// Pixels around the part in view that a filter may reach for, at least; a
+/// wider blur takes as many as it reaches.
 const MARGIN: f64 = 48.;
 
 impl Preview {
@@ -321,7 +322,8 @@ impl Workbench {
                     size(level),
                 )
             };
-            (around(MARGIN)?, around(0.)?)
+            let reach = f64::from(recipe.reach()) / step;
+            (around(MARGIN.max(reach))?, around(0.)?)
         } else {
             let pixels = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
             while !full && pixels(size(level)) > MOST_PIXELS && level + 1 < pyramid.depth() {
@@ -409,6 +411,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let made = self.picture_size().map(|size| recipe.made_size(size));
+        if let Some((width, height)) = made
+            && !super::run::is_size_allowed(f64::from(width), f64::from(height))
+        {
+            return self.say(
+                "The picture would grow past 200 megapixels: make it smaller or crop it first",
+                cx,
+            );
+        }
         let layered = self.document().is_some_and(super::Document::takes_layers);
         let recipe = match recipe {
             Recipe::Overlay(overlay) if layered => {
@@ -521,16 +532,21 @@ impl Workbench {
         let Some(document) = self.document() else {
             return;
         };
-        let tables = auto(document.stack().pixels(), how);
-        if tables == Tables::same() {
-            let why = self.thin_layer();
-            self.say(
-                why.unwrap_or_else(|| format!("{label}: nothing to correct")),
-                cx,
-            );
-            return;
-        }
-        self.make(label, Recipe::Tables(Box::new(tables)), |_| {}, window, cx);
+        let pixels = document.stack().pixels().clone();
+        // Counting 200 megapixels takes a while, so it is done off the window's
+        // thread, as the correction itself is.
+        let count = move |_: &Job| Ok(auto(&pixels, how));
+        self.work_on(label, window, cx, count, move |this, tables, window, cx| {
+            if tables == Tables::same() {
+                let why = this.thin_layer();
+                this.say(
+                    why.unwrap_or_else(|| format!("{label}: nothing to correct")),
+                    cx,
+                );
+                return;
+            }
+            this.make(label, Recipe::Tables(Box::new(tables)), |_| {}, window, cx);
+        });
     }
 
     /// Put every setting of the active tool back to its start.
@@ -576,12 +592,22 @@ impl Workbench {
             Corners::CutOff => Rgba([0; 4]),
         };
         let size = warp::straightened_size(quad);
+        if !super::run::is_size_allowed(f64::from(size.0), f64::from(size.1)) {
+            self.say(
+                "The corners make a picture larger than 200 megapixels: bring them closer together",
+                cx,
+            );
+            return;
+        }
         let make = move |pixels: &RgbaImage, bottom: bool, job: &Job| {
             let under = if bottom { under } else { Rgba([0; 4]) };
             warp::straighten(pixels, quad, size, method, under, job)
         };
-        let done = |this: &mut Self| this.quad = None;
-        self.remake("Perspective", false, window, cx, |_| None, make, done);
+        // Asked for while other work goes on, it waits its turn (spec UX-04).
+        self.in_turn("Perspective", window, cx, move |this, window, cx| {
+            let done = |this: &mut Self| this.quad = None;
+            this.remake("Perspective", false, window, cx, |_| None, make, done);
+        });
     }
 
     /// Four corners to drag, a little inside the picture's own.

@@ -2,6 +2,8 @@
 //! the file. Nothing here touches the window.
 
 pub mod colour;
+#[cfg(test)]
+mod damaged_tests;
 pub mod decode;
 pub mod details;
 pub mod edit;
@@ -60,6 +62,10 @@ pub struct Picture {
     /// effects, or layers that can't be shown at all. Saving over it loses
     /// that.
     pub simplified: bool,
+    /// The file's colours are deeper than the 8 bits a channel kept here, in
+    /// printing inks or Lab, or come with saved selections: saving over it
+    /// keeps only what is shown.
+    pub reduced: bool,
     pub file_size: u64,
     pub has_alpha: bool,
     /// What the file says about the picture, to go into the saved one.

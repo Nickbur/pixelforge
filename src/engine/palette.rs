@@ -116,8 +116,10 @@ fn text(file: &str) -> Vec<Rgba<u8>> {
             let word = line.split([' ', ',', ';', '\t']).next()?;
             let digits = word.trim_start_matches('#');
             // Eight digits are alpha and a colour, as Paint.NET writes them.
+            // The cut is by bytes, and a word of other letters has no byte
+            // boundary to promise there.
             let digits = if digits.len() == 8 {
-                &digits[2..]
+                digits.get(2..)?
             } else {
                 digits
             };
@@ -276,6 +278,12 @@ mod tests {
         riff.extend([1, 2, 3, 0, 4, 5, 6, 0]);
         assert_eq!(read(&riff).unwrap(), [rgb(1, 2, 3), rgb(4, 5, 6)]);
         assert_eq!(read(b"shopping list"), None);
+    }
+
+    #[test]
+    fn a_word_of_eight_bytes_that_is_no_colour_is_passed_over() {
+        let file = "a\u{e9}12345\n#102030\n".as_bytes();
+        assert_eq!(read(file).unwrap(), [rgb(16, 32, 48)]);
     }
 
     #[test]

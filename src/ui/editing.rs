@@ -2,8 +2,9 @@
 //! comes back as one step of the history. Selections live here too.
 
 use super::command::Cmd;
+use super::models::Marks;
 use super::queue::BUSY;
-use super::{Outline, Workbench};
+use super::{Drag, Outline, Workbench};
 use crate::engine::Area;
 use crate::engine::history::{Change, History, Redraw};
 use crate::engine::job::{Cancelled, Job};
@@ -51,6 +52,7 @@ impl Workbench {
             }
             return;
         }
+        self.stop_playing();
         let page = self.page();
         let job = Job::default();
         let id = self.begin_work(label.into(), Some(job.clone()), cx);
@@ -62,7 +64,12 @@ impl Workbench {
                 // no use.
                 if this.finish_work(id) {
                     if let Ok(made) = made {
-                        this.go_to_page(page);
+                        this.go_to_page(page, window, cx);
+                        // A result may remake the list that a held row or curve
+                        // point has its place in.
+                        if matches!(this.drag, Some(Drag::Layer(_) | Drag::Curve(_))) {
+                            this.drag = None;
+                        }
                         done(this, made, window, cx);
                     }
                     this.start_next(window, cx);
@@ -251,6 +258,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stop_playing();
         let Some(document) = self.document_mut() else {
             return;
         };
@@ -273,32 +281,57 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
-        self.redraw_touched(redraw, window);
+        self.redraw_touched(redraw, window, cx);
         if redraw != Redraw::Selection {
             self.follow_pixels(window, cx);
         }
     }
 
     /// Let go of all that shows the picture as it was.
-    pub(super) fn redraw_touched(&mut self, redraw: Redraw, window: &mut Window) {
+    pub(super) fn redraw_touched(
+        &mut self,
+        redraw: Redraw,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(document) = self.document_mut() else {
             return;
         };
+        // A step taken back or made again on another page brings the selection
+        // of the page it was made on.
+        let size = document.stack().size();
+        if document
+            .selection
+            .as_ref()
+            .is_some_and(|mask| mask.size() != size)
+        {
+            document.selection = None;
+        }
         match redraw {
             Redraw::Whole => {
                 document.tiles.clear(window);
-                let (width, height) = document.stack().size();
                 self.shapes += 1;
-                self.viewport.set_picture(width, height);
-                self.outline = None;
-                self.text_at = None;
-                self.pointer = None;
+                self.viewport.set_picture(size.0, size.1);
+                self.drop_places();
                 self.prepare_crop();
             }
             Redraw::Area(frame, area) => document.tiles.forget(frame, area, window),
             Redraw::Layers => document.tiles.clear(window),
-            Redraw::Selection => {}
+            Redraw::Selection => return,
         }
+        self.difference_outdated(window, cx);
+    }
+
+    /// What was set down by its place on the picture means nothing once the
+    /// picture has another size or shape.
+    pub(super) fn drop_places(&mut self) {
+        self.marks = Marks::default();
+        self.erasing = None;
+        self.cut = None;
+        self.quad = None;
+        self.outline = None;
+        self.text_at = None;
+        self.pointer = None;
     }
 
     /// The title, the histogram and the size of the file to be, after the pixels
@@ -319,6 +352,12 @@ impl Workbench {
                 },
                 cx,
             );
+        }
+        let lost = self
+            .document_mut()
+            .and_then(|document| document.history.take_loss());
+        if let Some(text) = lost {
+            self.say(text, cx);
         }
     }
 

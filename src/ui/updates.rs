@@ -2,6 +2,7 @@
 //! UX-07), and About.
 
 use super::Workbench;
+use super::command::Cmd;
 use super::theme::{MONO, hsla, palette};
 use crate::associations::{self, Group};
 use crate::update::{self, Available, Feed};
@@ -111,12 +112,14 @@ impl Workbench {
             let bytes = update::download(&found)?;
             update::start_install(&found, bytes)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
-            let _ = this.update(cx, |this, cx| match outcome {
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                // Changes made while it downloaded are asked about, as on any
+                // other way out.
                 Ok(()) => {
                     log::info!("the new version is being put in place");
-                    cx.quit();
+                    this.run(Cmd::Close, window, cx);
                 }
                 Err(e) => {
                     log::warn!("the update was not installed: {e}");
